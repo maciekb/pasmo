@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import subprocess
@@ -182,6 +183,12 @@ def main():
     elif not args.debug:
         extension = "deb" if fmt == "deb" else "exe"
         package, = directory.glob(f"pasmo_{config['version']}_*.{extension}")
+    if not args.debug:
+        arch = {"arm64": "arm64", "aarch64": "arm64", "amd64": "x86_64", "x86_64": "x86_64"}[platform.machine().lower()]
+        system = {"darwin": "macos", "linux": "linux", "win32": "windows"}[sys.platform]
+        renamed = directory / f"pasmo-{version}-{system}-{arch}{package.suffix}"
+        package.replace(renamed)
+        package = renamed
     if not args.debug:
         with package.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()

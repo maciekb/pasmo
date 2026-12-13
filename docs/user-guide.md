@@ -1,5 +1,47 @@
 # Using pasmo
 
+## Installation
+
+Download the package and matching `.sha256` file for your platform from the [download table](../README.md#download). Save both in the same folder and verify them before installation. A matching checksum detects a corrupted or changed download, but does not establish who published it; a checksum from the same source is not an independent signature.
+
+### macOS
+
+The ZIP is for Apple Silicon and macOS 13 or later. In Terminal, change to the download folder and run:
+
+```sh
+shasum -a 256 -c pasmo_0.1.0-alpha.1_arm64-macos.zip.sha256
+```
+
+Only continue if the result is `OK`. Open the ZIP and move `pasmo.app` to Applications. This build is ad hoc signed, not Developer ID signed or notarized; Gatekeeper may block it. Do not bypass system protections. If blocked, wait for a trusted signed and notarized release or build from source.
+
+### Windows
+
+The installer is for x64 Windows. In PowerShell, change to the download folder and compare the hash with the first value in the checksum file:
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\pasmo_0.1.0-alpha.1_x64-setup.exe
+Get-Content .\pasmo_0.1.0-alpha.1_x64-setup.exe.sha256
+```
+
+Only continue if the hashes match. Run the installer and follow its prompts. The installer is unsigned and Windows may warn or block it; do not bypass system protections. If blocked, wait for a trusted signed release or build from source.
+
+### Linux
+
+The Debian package is for amd64. In a terminal, change to the download folder and run:
+
+```sh
+sha256sum -c pasmo_0.1.0-alpha.1_amd64.deb.sha256
+sudo apt install ./pasmo_0.1.0-alpha.1_amd64.deb
+```
+
+Run the install command only if the checksum reports `OK`. The package installs udev rules for device access; reconnect the device after installation if needed. Do not run the graphical app as root.
+
+### Updates and removal
+
+There is no automatic updater. Check the [releases page](https://github.com/maciekb/pasmo/releases) for a newer version, download and verify its package and checksum, then quit pasmo before installing it. Replace the app in Applications on macOS, run the new installer on Windows, or install the new Debian package with `sudo apt install ./<package>.deb` on Linux. Back up your profiles first.
+
+To remove pasmo, quit it and move `pasmo.app` to Trash on macOS, uninstall it from Windows Settings → Apps, or run `sudo apt remove pasmo` on Debian-based Linux. Disable **Start at login** first if enabled. Removing the app does not necessarily remove your configuration or exported files; see [profiles and privacy](#profiles-and-privacy).
+
 Start in **Connections**. If you only want to design a curve, go straight to **Equalizer**. Offline edits do not change the sound coming from your computer. Save the working copy in **Profiles** before quitting.
 
 Use **Tab** and **Shift+Tab** to move between controls. The view scrolls to the focused row. Press **Enter** or **Space** to activate a focused button.
@@ -75,6 +117,22 @@ On macOS, the **File** menu opens the same import and export dialogs from any ta
 - On a writable BTR17 preset, review all ten bands and the preamp, then choose **Replace hardware profile** and confirm. Save a copy of the original first.
 
 Local preferences and profiles live in `settings.json` and `library.json` in the [application configuration directory](development.md#local-data). If pasmo cannot read the library or detects an external change, it blocks local saves and deletions. Export any unsaved curve before restarting. Back up the file before repairing it.
+
+To back up settings and named profiles, quit pasmo and copy `settings.json` and `library.json` from the directory for your system to a safe location:
+
+- macOS: `~/Library/Application Support/com.maciekb.pasmo/`
+- Windows: `%APPDATA%\maciekb\pasmo\config\` (paste this path into File Explorer).
+- Linux: `$XDG_CONFIG_HOME/pasmo/`, or `~/.config/pasmo/` if `XDG_CONFIG_HOME` is unset.
+
+To restore, quit pasmo and copy the saved files back to that directory, replacing the current files. You can also export individual profiles as text or XML; exported files are separate from the library and must be backed up or deleted separately. To remove local preferences and saved profiles after uninstalling, delete the configuration directory after making any backup you want to keep. This does not reset device settings or remove profiles you exported elsewhere.
+
+Local editing and saved profiles do not require an account or internet access. AutoEq requests its index and selected profiles from GitHub; Community searches send your query to FiiO. Those services receive the requests under their own privacy policies. Bluetooth and local-network connections communicate with your device.
+
+## Build information and updates
+
+In builds after alpha.1, open **Settings → About pasmo** for the version, commit, platform, licenses and issue tracker. **Copy diagnostics** copies only the version, commit, operating system and CPU architecture, not profiles or device identifiers.
+
+**Check for Updates…** requests the public release list from GitHub using the app version in the user agent. Stable builds consider only stable releases. Prerelease builds also consider prereleases. **Open release** opens the selected version in your browser. pasmo does not check in the background, download an installer or install updates automatically.
 
 ## Language and window behavior
 

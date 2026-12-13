@@ -5489,6 +5489,8 @@ dependencies = [
  "notify 8.2.2",
  "objc2-service-management",
  "pasmo-core",
+ "reqwest",
+ "semver",
  "serde",
  "serde_json",
  "sys-locale",

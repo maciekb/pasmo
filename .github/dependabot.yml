@@ -7,10 +7,17 @@ updates:
     groups:
       gpui:
         patterns: ["gpui*"]
+      crypto:
+        patterns: ["aes", "ecb", "rsa", "rand"]
+      transports:
+        patterns: ["hidapi", "btleplug", "bluer", "serialport", "windows-sys", "objc2*", "reqwest", "tokio"]
+        update-types: [minor, patch]
+      formats:
+        patterns: ["base64", "quick-xml", "serde*"]
         update-types: [minor, patch]
       rust-dependencies:
         patterns: ["*"]
-        exclude-patterns: ["gpui*"]
+        exclude-patterns: ["gpui*", "aes", "ecb", "rsa", "rand", "hidapi", "btleplug", "bluer", "serialport", "windows-sys", "objc2*", "reqwest", "tokio", "base64", "quick-xml", "serde*"]
         update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: /

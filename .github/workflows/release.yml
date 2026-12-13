@@ -1,10 +1,130 @@
 name: Release packages
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version without v (must match Cargo.toml and Packager.toml)'
+        required: true
+        type: string
+      reviewed_sha:
+        description: 'Full reviewed commit SHA (must match selected ref)'
+        required: true
+        type: string
+      draft_release:
+        description: 'Create a draft release using the existing verified signed tag'
+        required: true
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Validate version, reviewed commit and release notes
+        env:
+          VERSION: ${{ inputs.version }}
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+          DRAFT_RELEASE: ${{ inputs.draft_release }}
+        run: python3 packaging/release.py
+      - name: Verify signed tag and absence of release
+        if: inputs.draft_release
+        env:
+          VERSION: ${{ inputs.version }}
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash packaging/check-release-tag.sh
   package:
+    needs: validate
     uses: ./.github/workflows/desktop.yml
     with:
       release: true
+      version: ${{ inputs.version }}
+  attest:
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      matrix:
+        include:
+          - artifact: macOS-ARM64
+            platform: macos-arm64
+            extension: zip
+          - artifact: Windows-X64
+            platform: windows-x86_64
+            extension: exe
+          - artifact: Linux-X64
+            platform: linux-x86_64
+            extension: deb
+    env:
+      PACKAGE: pasmo-${{ inputs.version }}-${{ matrix.platform }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: pasmo-release-${{ matrix.artifact }}
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: ${{ env.PACKAGE }}.${{ matrix.extension }}
+      - uses: actions/attest-sbom@4651f806c01d8637787e274ac3bdf724ef169f34 # v3
+        with:
+          subject-path: ${{ env.PACKAGE }}.${{ matrix.extension }}
+          sbom-path: ${{ env.PACKAGE }}.cdx.json
+  draft:
+    if: inputs.draft_release
+    needs: attest
+    concurrency:
+      group: release-draft-${{ inputs.version }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Validate release metadata
+        env:
+          VERSION: ${{ inputs.version }}
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+          DRAFT_RELEASE: 'true'
+        run: python3 packaging/release.py
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: pasmo-release-*
+          path: release-assets
+          merge-multiple: true
+      - name: Check release assets
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          cd release-assets
+          shopt -s nullglob
+          macos=(pasmo-"${VERSION}"-macos-*.zip)
+          windows=(pasmo-"${VERSION}"-windows-*.exe)
+          linux=(pasmo-"${VERSION}"-linux-*.deb)
+          test "${#macos[@]}" -eq 1
+          test "${#windows[@]}" -eq 1
+          test "${#linux[@]}" -eq 1
+          for package in "${macos[@]}" "${windows[@]}" "${linux[@]}"; do
+            test -f "$package.sha256"
+            test -f "${package%.*}.cdx.json"
+            sha256sum --check "$package.sha256"
+          done
+      - name: Recheck signed tag and absence of release
+        env:
+          VERSION: ${{ inputs.version }}
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash packaging/check-release-tag.sh
+      - name: Create draft release
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=()
+          if [[ "$VERSION" == *-* ]]; then prerelease=(--prerelease); fi
+          gh release create "v${VERSION}" release-assets/* --verify-tag --draft \
+            --title "v${VERSION}" --notes-file "$RUNNER_TEMP/release-notes.md" "${prerelease[@]}"

@@ -8,6 +8,9 @@ on:
       release:
         type: boolean
         default: false
+      version:
+        type: string
+        default: ''
 concurrency:
   group: desktop-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -40,7 +43,7 @@ jobs:
           cache-bin: true
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked -p pasmo-core
+      - run: cargo test --locked --workspace
       - name: Check GPUI versions
         shell: bash
         run: |
@@ -63,6 +66,28 @@ jobs:
           else
             sha256sum --check ./*.sha256
           fi
+      - name: Generate target-specific CycloneDX SBOM
+        if: inputs.release
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          cargo install cargo-cyclonedx --version 0.5.10 --locked
+          cargo cyclonedx --manifest-path crates/pasmo/Cargo.toml --format json --spec-version 1.5
+          case "$RUNNER_OS" in
+            macOS) extension=zip; system=macos ;;
+            Windows) extension=exe; system=windows ;;
+            Linux) extension=deb; system=linux ;;
+          esac
+          case "$RUNNER_ARCH" in
+            ARM64) arch=arm64 ;;
+            X64) arch=x86_64 ;;
+            *) echo "Unsupported architecture: $RUNNER_ARCH" >&2; exit 1 ;;
+          esac
+          package="target/release/pasmo-${VERSION}-${system}-${arch}.${extension}"
+          sbom="${package%.*}.cdx.json"
+          test -f "$package"
+          cp crates/pasmo/pasmo.cdx.json "$sbom"
       - if: runner.os == 'Linux'
         run: |
           dpkg-deb --info "target/$PROFILE"/*.deb
@@ -77,4 +102,7 @@ jobs:
             target/${{ env.PROFILE }}/*.deb
             target/${{ env.PROFILE }}/*setup*.exe
             target/${{ env.PROFILE }}/*installer*.exe
+            target/${{ env.PROFILE }}/pasmo-*.zip
+            target/${{ env.PROFILE }}/pasmo-*.exe
+            target/${{ env.PROFILE }}/pasmo-*.cdx.json
             target/${{ env.PROFILE }}/*.sha256

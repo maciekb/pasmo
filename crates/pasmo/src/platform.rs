@@ -21,6 +21,8 @@ actions!(
     [
         OpenPasmo,
         OpenSettings,
+        AboutPasmo,
+        CheckUpdates,
         ClosePasmo,
         QuitPasmo,
         ImportProfile,
@@ -33,6 +35,8 @@ actions!(
 pub(super) enum Event {
     Open,
     Settings,
+    About,
+    CheckUpdates,
     File(FileCommand),
     Scan,
     Close,
@@ -244,12 +248,24 @@ impl Integration {
             while let Ok(event) = rx.recv().await {
                 if this
                     .update_in(cx, |this, window, cx| match event {
-                        Event::Open | Event::Scan | Event::Settings | Event::File(_) => {
+                        Event::Open
+                        | Event::Scan
+                        | Event::Settings
+                        | Event::File(_)
+                        | Event::About
+                        | Event::CheckUpdates => {
                             cx.activate(true);
                             window.activate_window();
                             match event {
                                 Event::Scan => this.scan(Route::Usb, cx),
                                 Event::Settings => this.select_page(Page::Settings, cx),
+                                Event::About | Event::CheckUpdates => crate::about::open(
+                                    cx.entity(),
+                                    this.runtime.clone(),
+                                    this.language,
+                                    matches!(event, Event::CheckUpdates),
+                                    cx,
+                                ),
                                 Event::File(command) => {
                                     this.select_page(Page::Library, cx);
                                     this.library
@@ -318,6 +334,12 @@ impl Integration {
         };
         cx.set_menus([
             Menu::new("pasmo").items([
+                MenuItem::action(l.tr("About pasmo", "O programie pasmo"), AboutPasmo),
+                MenuItem::action(
+                    l.tr("Check for Updates…", "Sprawdź aktualizacje…"),
+                    CheckUpdates,
+                ),
+                MenuItem::separator(),
                 MenuItem::action(l.tr("Open pasmo", "Otwórz pasmo"), OpenPasmo),
                 MenuItem::action(l.tr("Settings…", "Ustawienia…"), OpenSettings),
                 MenuItem::action(l.tr("Close window", "Zamknij okno"), ClosePasmo),
@@ -343,6 +365,8 @@ pub(super) fn actions(sender: Sender<Event>, cx: &mut App) {
         });
     }
     bind::<OpenPasmo>(cx, &sender, Event::Open);
+    bind::<AboutPasmo>(cx, &sender, Event::About);
+    bind::<CheckUpdates>(cx, &sender, Event::CheckUpdates);
     bind::<OpenSettings>(cx, &sender, Event::Settings);
     bind::<ClosePasmo>(cx, &sender, Event::Close);
     bind::<QuitPasmo>(cx, &sender, Event::Quit);
@@ -427,6 +451,11 @@ impl Desktop {
             .when(auto.is_none(), |view| view.child(crate::status_text(
                 "login-help", l.tr("Check login items in system settings.", "Sprawdź autostart w ustawieniach systemu."),
             ).text_sm()))
+            .child(Button::new("about-pasmo")
+                .label(l.tr("About pasmo", "O programie pasmo"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    crate::about::open(cx.entity(), this.runtime.clone(), this.language, false, cx);
+                })))
             .child(crate::focus_row("quit-action", h_flex().border_t_1().border_color(cx.theme().border).pt_4().child(
                 Button::new("quit")
                     .label(l.tr("Quit pasmo", "Zakończ pasmo"))

@@ -17,7 +17,7 @@ Run `cargo run --locked -p pasmo` for desktop development. You can edit curves, 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked -p pasmo-core
+cargo test --locked --workspace
 cargo tree --locked -d
 ```
 
@@ -27,9 +27,11 @@ Use GPUI Kit's re-exports. When updating dependencies, check the duplicate tree 
 
 The [Desktop workflow](../.github/workflows/desktop.yml) checks pull requests and pushes to `main`. A new commit cancels the previous run for that PR. Debug jobs have a 30-minute limit and keep installers for seven days. The Rust cache includes Cargo binaries and separates build profiles and packager versions.
 
-To prepare release candidates, select **Actions → Release packages → Run workflow** and choose the reviewed ref. The [manual workflow](../.github/workflows/release.yml) runs the same checks, builds optimized packages with a 60-minute limit per platform and retains artifacts for 30 days. It does not publish a GitHub release or perform distribution signing or notarization. Follow the [release checklist](implementation-plan.md#release-checklist) before distribution.
+In **Actions → Release packages → Run workflow**, select the reviewed ref and enter its full commit SHA and version without `v`. The [workflow](../.github/workflows/release.yml) checks the selected commit and package versions. By default it only builds, tests and attests the three optimized packages (60 minutes per platform, 30 days of artifact retention). Each has a SHA-256 file and a target-specific CycloneDX SBOM. Run `gh attestation verify PACKAGE --repo maciekb/pasmo` on the downloaded installer or ZIP, replacing `PACKAGE` with its filename.
 
-Dependabot checks Cargo and GitHub Actions weekly. Review GPUI updates separately, including changes to pinned versions and the duplicate tree. Keep external actions pinned to full commit hashes with version comments.
+For a draft, first complete the [release checklist](implementation-plan.md#release-checklist) and include one `## [VERSION] - YYYY-MM-DD` section with English release notes in the reviewed changelog. After approval to tag, use `git tag -s "v$VERSION" "$REVIEWED_SHA" -m "pasmo v$VERSION"` and `git push origin "refs/tags/v$VERSION"` with the reviewed values and a GitHub-verifiable signing key. Version tags cannot be moved or deleted. Select the draft option only after GitHub verifies the annotated tag. The workflow checks the tag and release status again before uploading. It does not sign installers, notarize or publish. Review the draft, assets and attestations before manual publication: newly published releases are immutable.
+
+Dependabot checks Cargo and GitHub Actions weekly. Review pinned actions first, then general dependencies, formats, transports and cryptography, and finally GPUI. Require all platform checks for each change. Exercise file round trips for format updates, protocol fixtures and authorized hardware checks for transport changes, and both languages and themes for GPUI. Review AES with ECB and RSA with its random number provider when their API versions change. Keep external actions pinned to full commit hashes with version comments.
 
 ## Localization
 
@@ -64,11 +66,11 @@ cargo install cargo-packager --version 0.11.8 --locked
 python3 packaging/package.py
 ```
 
-On Windows use `py -3` in place of `python3` if needed. Add `--debug` for `target/debug` instead of `target/release`. The [packaging script](../packaging/package.py) checks that the versions in [Cargo.toml](../Cargo.toml) and [Packager.toml](../Packager.toml) match, builds the binary and bundles third-party notices. It produces `pasmo.app` and `pasmo-macos.zip` on macOS, an NSIS installer on Windows or a `.deb` on Linux.
+On Windows use `py -3` in place of `python3` if needed. Add `--debug` for `target/debug` instead of `target/release`. The [packaging script](../packaging/package.py) checks workspace and packager versions, builds the binary and bundles third-party notices. Release packages use `pasmo-VERSION-SYSTEM-ARCH` with `.zip` for macOS, `.exe` for Windows or `.deb` for Linux. About displays the Git revision from the checkout. For an archive build, set `PASMO_GIT_COMMIT` to the source commit hash.
 
 Use [Semantic Versioning](https://semver.org/). Keep the workspace, lockfile and packager versions in sync. For prereleases use `alpha.N`, `beta.N` or `rc.N` (N from 1 to 255). Debian uses `~` before the prerelease so upgrades sort correctly. macOS uses the numeric version for display and a build suffix such as `a1` for the alpha.
 
-Release builds write a `.sha256` file next to the finished installer or ZIP, after any signing and stapling. From the download directory, run `shasum -a 256 -c pasmo-macos.zip.sha256` on macOS, `sha256sum -c *.deb.sha256` on Linux, or compare `Get-FileHash -Algorithm SHA256 <installer>` with the sidecar on Windows. Verify the inner package, not the GitHub Actions artifact wrapper.
+Release builds write a `.sha256` file next to the finished installer or ZIP after any signing and stapling. [Verify the package](user-guide.md#installation), not the GitHub Actions artifact wrapper.
 
 The packaged resources include `LICENSE.txt` for pasmo and `ThirdPartyNotices.txt` for the target's normal Cargo dependencies. Each entry links to the exact crate source archive. For MPL-2.0 components, keep those sources available and provide any distributed modifications as well. The native HIDAPI library uses the BSD option, separate from the Rust wrapper. GPUI Kit's code and its Lucide icon notices are also separate.
 
