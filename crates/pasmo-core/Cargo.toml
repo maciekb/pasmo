@@ -21,7 +21,7 @@ serialport = "4"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 quick-xml = "0.38"
 base64 = "0.22"
-aes = "0.8"
+aes = "0.9"
 ecb = { version = "0.1", features = ["alloc"] }
 rsa = "0.9"
 rand = "0.8"
