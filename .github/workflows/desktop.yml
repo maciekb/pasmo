@@ -1,5 +1,16 @@
 name: Desktop
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: false
+concurrency:
+  group: desktop-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
@@ -9,17 +20,24 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ inputs.release && 60 || 30 }}
+    env:
+      PROFILE: ${{ inputs.release && 'release' || 'debug' }}
+      PACKAGER_VERSION: 0.11.8
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libfontconfig-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev libxcb-xkb-dev libvulkan-dev libudev-dev libdbus-1-dev libssl-dev libzstd-dev clang
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
       - run: rustup show active-toolchain
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ env.PROFILE }}-packager-${{ env.PACKAGER_VERSION }}
+          cache-bin: true
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked -p pasmo-core
@@ -28,18 +46,24 @@ jobs:
         run: |
           cargo tree --locked -d > "$RUNNER_TEMP/duplicates.txt"
           if grep -E '^gpui(-pre|-kit)? v' "$RUNNER_TEMP/duplicates.txt"; then exit 1; fi
-      - run: cargo install cargo-packager --version 0.11.8 --locked
-      - run: python packaging/package.py --debug
+      - name: Install cargo-packager if not cached
+        shell: bash
+        run: |
+          if [[ "$(cargo packager --version 2>/dev/null)" != "cargo-packager $PACKAGER_VERSION" ]]; then
+            cargo install cargo-packager --version "=${PACKAGER_VERSION}" --locked
+          fi
+      - run: python packaging/package.py ${{ !inputs.release && '--debug' || '' }}
       - if: runner.os == 'Linux'
         run: |
-          dpkg-deb --info target/debug/*.deb
-          dpkg-deb --contents target/debug/*.deb | grep 70-pasmo.rules
-      - uses: actions/upload-artifact@v6
+          dpkg-deb --info "target/$PROFILE"/*.deb
+          dpkg-deb --contents "target/$PROFILE"/*.deb | grep 70-pasmo.rules
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: pasmo-${{ runner.os }}-${{ runner.arch }}
+          name: pasmo-${{ env.PROFILE }}-${{ runner.os }}-${{ runner.arch }}
+          retention-days: ${{ inputs.release && 30 || 7 }}
           if-no-files-found: error
           path: |
-            target/debug/pasmo-macos.zip
-            target/debug/*.deb
-            target/debug/*setup*.exe
-            target/debug/*installer*.exe
+            target/${{ env.PROFILE }}/pasmo-macos.zip
+            target/${{ env.PROFILE }}/*.deb
+            target/${{ env.PROFILE }}/*setup*.exe
+            target/${{ env.PROFILE }}/*installer*.exe
