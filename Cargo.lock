@@ -5512,7 +5512,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
  "quick-xml 0.38.4",
- "rand 0.8.8",
+ "rand 0.10.5",
  "reqwest",
  "rsa",
  "serde",

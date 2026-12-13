@@ -24,7 +24,7 @@ base64 = "0.22"
 aes = "0.8"
 ecb = { version = "0.1", features = ["alloc"] }
 rsa = "0.9"
-rand = "0.8"
+rand = "0.10"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
