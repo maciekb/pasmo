@@ -1,6 +1,7 @@
 """Build and package pasmo on its target OS. Public macOS signing is opt-in."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -122,8 +123,15 @@ def local_identity():
     return fingerprint
 
 
-def macos(directory, notarize):
+def macos(directory, notarize, version):
     app = directory / "pasmo.app"
+    base, _, prerelease = version.partition("-")
+    if prerelease:
+        stage, number = prerelease.split(".")
+        suffix = {"alpha": "a", "beta": "b", "rc": "fc"}[stage]
+        plist = app / "Contents/Info.plist"
+        run("plutil", "-replace", "CFBundleShortVersionString", "-string", base, plist)
+        run("plutil", "-replace", "CFBundleVersion", "-string", base + suffix + number, plist)
     identity = os.environ["PASMO_SIGN_IDENTITY"] if notarize else local_identity()
     run("codesign", "--force", "--sign", identity, *(["--options", "runtime", "--timestamp"] if notarize else []), app)
     run("codesign", "--verify", "--strict", app)
@@ -141,6 +149,7 @@ def macos(directory, notarize):
         run("spctl", "--assess", "--type", "execute", app)
         compress()
     run("unzip", "-tq", archive)
+    return archive
 
 
 def main():
@@ -156,6 +165,9 @@ def main():
     if config["version"] != version:
         parser.error("Packager.toml and Cargo.toml versions differ")
     fmt = {"darwin": "app", "linux": "deb", "win32": "nsis"}[sys.platform]
+    if fmt == "deb":
+        # Debian sorts a tilde before the final version, unlike a hyphen.
+        config["version"] = version.replace("-", "~", 1)
     directory = Path("target") / ("debug" if args.debug else "release")
     run("cargo", "build", "--locked", "-p", "pasmo", *([] if args.debug else ["--release"]))
     notice = directory / "ThirdPartyNotices.txt"
@@ -166,7 +178,16 @@ def main():
     ]
     run("cargo", "packager", "-c", json.dumps(config), "-o", directory, "-f", fmt)
     if sys.platform == "darwin":
-        macos(directory, args.notarize)
+        package = macos(directory, args.notarize, version)
+    elif not args.debug:
+        extension = "deb" if fmt == "deb" else "exe"
+        package, = directory.glob(f"pasmo_{config['version']}_*.{extension}")
+    if not args.debug:
+        with package.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        package.with_name(package.name + ".sha256").write_text(
+            f"{digest}  {package.name}\n", encoding="utf-8", newline="\n"
+        )
 
 
 if __name__ == "__main__":

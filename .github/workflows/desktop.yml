@@ -53,6 +53,16 @@ jobs:
             cargo install cargo-packager --version "=${PACKAGER_VERSION}" --locked
           fi
       - run: python packaging/package.py ${{ !inputs.release && '--debug' || '' }}
+      - name: Verify release package checksum
+        if: inputs.release
+        shell: bash
+        working-directory: target/release
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            shasum -a 256 -c ./*.sha256
+          else
+            sha256sum --check ./*.sha256
+          fi
       - if: runner.os == 'Linux'
         run: |
           dpkg-deb --info "target/$PROFILE"/*.deb
@@ -67,3 +77,4 @@ jobs:
             target/${{ env.PROFILE }}/*.deb
             target/${{ env.PROFILE }}/*setup*.exe
             target/${{ env.PROFILE }}/*installer*.exe
+            target/${{ env.PROFILE }}/*.sha256

@@ -8,7 +8,7 @@ pasmo is a desktop controller for FiiO audio devices, written in Rust with GPUI 
 
 pasmo is an independent project. It is not affiliated with or endorsed by FiiO.
 
-**Development build.** There is no notarized public release yet.
+**Development build:** [v0.1.0-alpha.1](CHANGELOG.md) is in preparation. There is no notarized public release yet.
 
 ![Offline equalizer with a 6 dB peak at 32 Hz](docs/screenshots/equalizer.png)
 

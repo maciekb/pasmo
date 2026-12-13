@@ -223,7 +223,7 @@ impl Desktop {
                     .read(cx)
                     .library
                     .clone()
-                    .update(cx, |library, cx| library.dismiss_import(cx))
+                    .update(cx, |library, cx| library.dismiss(cx))
             {
                 cx.stop_propagation();
             }
