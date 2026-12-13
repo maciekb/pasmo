@@ -25,6 +25,12 @@ For a focused run, append a test filter, for example `cargo test --locked -p pas
 
 Use GPUI Kit's re-exports. When updating dependencies, check the duplicate tree for multiple versions of `gpui`, `gpui-pre` or `gpui-kit`. The [research notes](research-stack.md#gpui-version-boundaries) explain the version boundary. CI also builds debug packages on macOS, Windows and Linux. Building a package does not establish hardware support.
 
+The [Desktop workflow](../.github/workflows/desktop.yml) checks pull requests and pushes to `main`. A new commit cancels the previous run for that PR. Debug jobs have a 30-minute limit and keep installers for seven days. The Rust cache includes Cargo binaries and separates build profiles and packager versions.
+
+To prepare release candidates, select **Actions → Release packages → Run workflow** and choose the reviewed ref. The [manual workflow](../.github/workflows/release.yml) runs the same checks, builds optimized packages with a 60-minute limit per platform and retains artifacts for 30 days. It does not publish a GitHub release or perform distribution signing or notarization. Follow the [release checklist](implementation-plan.md#release-checklist) before distribution.
+
+Dependabot checks Cargo and GitHub Actions weekly. Review GPUI updates separately, including changes to pinned versions and the duplicate tree. Keep external actions pinned to full commit hashes with version comments.
+
 ## Localization
 
 Project text is English. The app GUI supports English and Polish. Keep translations in `crates/pasmo/src`, including native menus, accessibility labels, status messages and validation errors. The core returns values and English diagnostics. Never translate serialized keys, protocol identifiers, file format tokens, user names or catalog entries.

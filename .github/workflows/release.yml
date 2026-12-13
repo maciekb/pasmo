@@ -1,0 +1,10 @@
+name: Release packages
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    uses: ./.github/workflows/desktop.yml
+    with:
+      release: true

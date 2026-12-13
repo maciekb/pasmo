@@ -1,5 +1,9 @@
 # pasmo
 
+[![Desktop CI](https://github.com/maciekb/pasmo/actions/workflows/desktop.yml/badge.svg?branch=main)](https://github.com/maciekb/pasmo/actions/workflows/desktop.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![Rust 1.100.1](https://img.shields.io/badge/Rust-1.100.1-orange)](rust-toolchain.toml)
+
 pasmo is a desktop controller for FiiO audio devices, written in Rust with GPUI Kit. Edit a parametric equalizer (PEQ), compare profiles and check what the device actually accepted. pasmo changes device settings. It does not process system audio, change your audio output or install firmware.
 
 pasmo is an independent project. It is not affiliated with or endorsed by FiiO.
