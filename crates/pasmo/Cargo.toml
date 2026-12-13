@@ -10,7 +10,7 @@ publish.workspace = true
 anyhow.workspace = true
 async-channel = "2"
 directories = "6"
-notify = "8"
+notify = "9"
 pasmo-core = { path = "../pasmo-core" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 semver = "1"
