@@ -5479,7 +5479,7 @@ dependencies = [
 
 [[package]]
 name = "pasmo"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5500,7 +5500,7 @@ dependencies = [
 
 [[package]]
 name = "pasmo-core"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "aes",
  "anyhow",
