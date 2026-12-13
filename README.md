@@ -9,7 +9,7 @@ pasmo is a desktop controller for FiiO audio devices, written in Rust with GPUI 
 
 pasmo is an independent project. It is not affiliated with or endorsed by FiiO.
 
-**Alpha release:** [v0.1.0-alpha.1](https://github.com/maciekb/pasmo/releases/tag/v0.1.0-alpha.1) is a prerelease. Hardware support is limited; see [compatibility](#compatibility).
+**Alpha release:** [v0.1.0-alpha.2](https://github.com/maciekb/pasmo/releases/tag/v0.1.0-alpha.2) is a prerelease. Hardware support is limited; see [compatibility](#compatibility).
 
 ![Offline equalizer with a 6 dB peak at 32 Hz](docs/screenshots/equalizer.png)
 
@@ -19,9 +19,9 @@ Choose the package for your system and download its matching checksum:
 
 | Platform | Package | SHA-256 |
 | --- | --- | --- |
-| macOS 13+ on Apple Silicon | [ZIP](https://github.com/maciekb/pasmo/releases/download/v0.1.0-alpha.1/pasmo_0.1.0-alpha.1_arm64-macos.zip) | [Checksum](https://github.com/maciekb/pasmo/releases/download/v0.1.0-alpha.1/pasmo_0.1.0-alpha.1_arm64-macos.zip.sha256) |
-| Windows x64 | [Installer](https://github.com/maciekb/pasmo/releases/download/v0.1.0-alpha.1/pasmo_0.1.0-alpha.1_x64-setup.exe) | [Checksum](https://github.com/maciekb/pasmo/releases/download/v0.1.0-alpha.1/pasmo_0.1.0-alpha.1_x64-setup.exe.sha256) |
-| Linux amd64 | [Debian package](https://github.com/maciekb/pasmo/releases/download/v0.1.0-alpha.1/pasmo_0.1.0-alpha.1_amd64.deb) | [Checksum](https://github.com/maciekb/pasmo/releases/download/v0.1.0-alpha.1/pasmo_0.1.0-alpha.1_amd64.deb.sha256) |
+| macOS 13+ on Apple Silicon | [ZIP](https://github.com/maciekb/pasmo/releases/download/v0.1.0-alpha.2/pasmo-0.1.0-alpha.2-macos-arm64.zip) | [Checksum](https://github.com/maciekb/pasmo/releases/download/v0.1.0-alpha.2/pasmo-0.1.0-alpha.2-macos-arm64.zip.sha256) |
+| Windows x64 | [Installer](https://github.com/maciekb/pasmo/releases/download/v0.1.0-alpha.2/pasmo-0.1.0-alpha.2-windows-x86_64.exe) | [Checksum](https://github.com/maciekb/pasmo/releases/download/v0.1.0-alpha.2/pasmo-0.1.0-alpha.2-windows-x86_64.exe.sha256) |
+| Linux amd64 | [Debian package](https://github.com/maciekb/pasmo/releases/download/v0.1.0-alpha.2/pasmo-0.1.0-alpha.2-linux-x86_64.deb) | [Checksum](https://github.com/maciekb/pasmo/releases/download/v0.1.0-alpha.2/pasmo-0.1.0-alpha.2-linux-x86_64.deb.sha256) |
 
 The macOS build is ad hoc signed, not Developer ID signed or notarized, and Gatekeeper may block it. The Windows installer is unsigned and may trigger a security warning. Do not bypass operating system protections. See the [installation and verification guide](docs/user-guide.md#installation) before installing.
 

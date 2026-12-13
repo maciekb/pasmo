@@ -9,7 +9,7 @@ Download the package and matching `.sha256` file for your platform from the [dow
 The ZIP is for Apple Silicon and macOS 13 or later. In Terminal, change to the download folder and run:
 
 ```sh
-shasum -a 256 -c pasmo_0.1.0-alpha.1_arm64-macos.zip.sha256
+shasum -a 256 -c pasmo-0.1.0-alpha.2-macos-arm64.zip.sha256
 ```
 
 Only continue if the result is `OK`. Open the ZIP and move `pasmo.app` to Applications. This build is ad hoc signed, not Developer ID signed or notarized; Gatekeeper may block it. Do not bypass system protections. If blocked, wait for a trusted signed and notarized release or build from source.
@@ -19,8 +19,8 @@ Only continue if the result is `OK`. Open the ZIP and move `pasmo.app` to Applic
 The installer is for x64 Windows. In PowerShell, change to the download folder and compare the hash with the first value in the checksum file:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\pasmo_0.1.0-alpha.1_x64-setup.exe
-Get-Content .\pasmo_0.1.0-alpha.1_x64-setup.exe.sha256
+Get-FileHash -Algorithm SHA256 .\pasmo-0.1.0-alpha.2-windows-x86_64.exe
+Get-Content .\pasmo-0.1.0-alpha.2-windows-x86_64.exe.sha256
 ```
 
 Only continue if the hashes match. Run the installer and follow its prompts. The installer is unsigned and Windows may warn or block it; do not bypass system protections. If blocked, wait for a trusted signed release or build from source.
@@ -30,8 +30,8 @@ Only continue if the hashes match. Run the installer and follow its prompts. The
 The Debian package is for amd64. In a terminal, change to the download folder and run:
 
 ```sh
-sha256sum -c pasmo_0.1.0-alpha.1_amd64.deb.sha256
-sudo apt install ./pasmo_0.1.0-alpha.1_amd64.deb
+sha256sum -c pasmo-0.1.0-alpha.2-linux-x86_64.deb.sha256
+sudo apt install ./pasmo-0.1.0-alpha.2-linux-x86_64.deb
 ```
 
 Run the install command only if the checksum reports `OK`. The package installs udev rules for device access; reconnect the device after installation if needed. Do not run the graphical app as root.
@@ -130,7 +130,7 @@ Local editing and saved profiles do not require an account or internet access. A
 
 ## Build information and updates
 
-In builds after alpha.1, open **Settings → About pasmo** for the version, commit, platform, licenses and issue tracker. **Copy diagnostics** copies only the version, commit, operating system and CPU architecture, not profiles or device identifiers.
+Open **Settings → About pasmo** for the version, commit, platform, licenses and issue tracker. **Copy diagnostics** copies only the version, commit, operating system and CPU architecture, not profiles or device identifiers.
 
 **Check for Updates…** requests the public release list from GitHub using the app version in the user agent. Stable builds consider only stable releases. Prerelease builds also consider prereleases. **Open release** opens the selected version in your browser. pasmo does not check in the background, download an installer or install updates automatically.
 
