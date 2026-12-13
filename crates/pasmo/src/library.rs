@@ -280,16 +280,15 @@ impl Library {
         cx.notify();
     }
 
-    pub(super) fn dismiss_import(&mut self, cx: &mut Context<Self>) -> bool {
-        if self
-            .preview
-            .as_ref()
-            .and_then(|p| p.file.as_ref())
-            .is_none()
-        {
+    pub(super) fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.confirm || self.pending_local.is_some() {
+            self.confirm = false;
+            self.pending_local = None;
+        } else if self.preview.is_some() {
+            self.clear_preview();
+        } else {
             return false;
         }
-        self.clear_preview();
         cx.notify();
         true
     }
@@ -951,7 +950,8 @@ impl Library {
                     .gap_2()
                     .child(
                         Button::new("local-confirm")
-                            .danger()
+                            .ghost()
+                            .text_color(cx.theme().danger)
                             .label(action)
                             .on_click(cx.listener(|this, _, _, cx| this.confirm_local(cx))),
                     )
@@ -1029,7 +1029,8 @@ impl Library {
                             .label(close)
                             .accessibility_label(format!("{close}: {name}"))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.dismiss_import(cx);
+                                this.clear_preview();
+                                cx.notify();
                             })),
                     ),
                 ));

@@ -210,6 +210,9 @@ These are packaging checks, not a legal review. In particular, `seahash` 4.1.0 s
 
 ## Release checklist
 
+- [ ] Update the [changelog](../CHANGELOG.md) and verify the tag matches the tested version. Mark `v0.1.0-alpha.1` as a prerelease, not the latest stable build.
+- [ ] Verify checksums on clean macOS, Windows and Linux hosts. Install and launch offline, save a profile, quit, upgrade in place and verify the profile and language survive. For a first release use an earlier development build as the baseline. Uninstall, check that the app and launcher are gone and record whether preferences remain.
+- [ ] On physical Windows and Linux machines, record the OS, app version, device, firmware, connection and result for each hardware check. Do not infer device support from CI.
 - [ ] Run the remote CI matrix. Sign the macOS app with the publisher's identity before permission testing.
 - [ ] Repeat stages 1–6 on the installed build, including BLE discovery, denied access, reconnects and cable removal during a read.
 - [ ] Verify keyboard navigation, VoiceOver, both languages, light and dark appearance, display scaling, sleep and resume.
