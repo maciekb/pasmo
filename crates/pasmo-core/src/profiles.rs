@@ -407,7 +407,8 @@ async fn community_search(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    let envelope = community_envelope(&fields, &key)?;
+    let public = RsaPublicKey::from_public_key_pem(PUBLIC_KEY)?;
+    let envelope = community_envelope(&fields, &key, &public)?;
     let endpoint = if browse {
         "get-share-peq"
     } else {
@@ -446,11 +447,10 @@ async fn community_search(
         entries.skip(offset).take(PAGE_SIZE).collect()
     })
 }
-fn community_envelope(fields: &Value, key: &str) -> Result<Value> {
+fn community_envelope(fields: &Value, key: &str, public: &RsaPublicKey) -> Result<Value> {
     let cipher = ecb::Encryptor::<aes::Aes256>::new_from_slice(key.as_bytes())
         .map_err(|_| anyhow!("invalid cipher key"))?
         .encrypt_padded_vec_mut::<Pkcs7>(&serde_json::to_vec(fields)?);
-    let public = RsaPublicKey::from_public_key_pem(PUBLIC_KEY)?;
     let wrapped = public.encrypt(&mut OsRng, Pkcs1v15Encrypt, key.as_bytes())?;
     Ok(json!({"cipherSign": STANDARD.encode(wrapped), "cipherText": STANDARD.encode(cipher)}))
 }
@@ -558,12 +558,24 @@ mod tests {
         let fields = json!({"pageNumber": 1, "records": []});
         // AES-256-ECB with PKCS#7, independently generated with OpenSSL.
         let ciphertext = "PkVTl3juGQe0880I18KnCCnWmCDISALU1zYG3iTw9pk=";
-        let envelope = community_envelope(&fields, key).unwrap();
+        use rsa::{RsaPrivateKey, pkcs8::DecodePrivateKey};
+        let private =
+            RsaPrivateKey::from_pkcs8_pem(include_str!("testdata/community-fixture-private.txt"))
+                .unwrap();
+        let public = RsaPublicKey::from_public_key_pem(include_str!(
+            "testdata/community-fixture-public.txt"
+        ))
+        .unwrap();
+        let envelope = community_envelope(&fields, key, &public).unwrap();
         assert_eq!(envelope["cipherText"], ciphertext);
         let sign = envelope["cipherSign"].as_str().unwrap();
         let sign_bytes = STANDARD.decode(sign).unwrap();
         assert_eq!(sign_bytes.len(), 256);
-        assert_eq!(STANDARD.encode(sign_bytes), sign);
+        assert_eq!(STANDARD.encode(&sign_bytes), sign);
+        assert_eq!(
+            private.decrypt(Pkcs1v15Encrypt, &sign_bytes).unwrap(),
+            key.as_bytes()
+        );
         assert_eq!(
             community_response(&json!({"code": 200, "data": ciphertext}), key).unwrap(),
             fields
