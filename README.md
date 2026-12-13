@@ -1,6 +1,7 @@
 # pasmo
 
 [![Desktop CI](https://github.com/maciekb/pasmo/actions/workflows/desktop.yml/badge.svg?branch=main)](https://github.com/maciekb/pasmo/actions/workflows/desktop.yml)
+[![Release](https://img.shields.io/github/v/release/maciekb/pasmo?include_prereleases)](https://github.com/maciekb/pasmo/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Rust 1.100.1](https://img.shields.io/badge/Rust-1.100.1-orange)](rust-toolchain.toml)
 
@@ -8,9 +9,21 @@ pasmo is a desktop controller for FiiO audio devices, written in Rust with GPUI 
 
 pasmo is an independent project. It is not affiliated with or endorsed by FiiO.
 
-**Development build:** [v0.1.0-alpha.1](CHANGELOG.md) is in preparation. There is no notarized public release yet.
+**Alpha release:** [v0.1.0-alpha.1](https://github.com/maciekb/pasmo/releases/tag/v0.1.0-alpha.1) is a prerelease. Hardware support is limited; see [compatibility](#compatibility).
 
 ![Offline equalizer with a 6 dB peak at 32 Hz](docs/screenshots/equalizer.png)
+
+## Download
+
+Choose the package for your system and download its matching checksum:
+
+| Platform | Package | SHA-256 |
+| --- | --- | --- |
+| macOS 13+ on Apple Silicon | [ZIP](https://github.com/maciekb/pasmo/releases/download/v0.1.0-alpha.1/pasmo_0.1.0-alpha.1_arm64-macos.zip) | [Checksum](https://github.com/maciekb/pasmo/releases/download/v0.1.0-alpha.1/pasmo_0.1.0-alpha.1_arm64-macos.zip.sha256) |
+| Windows x64 | [Installer](https://github.com/maciekb/pasmo/releases/download/v0.1.0-alpha.1/pasmo_0.1.0-alpha.1_x64-setup.exe) | [Checksum](https://github.com/maciekb/pasmo/releases/download/v0.1.0-alpha.1/pasmo_0.1.0-alpha.1_x64-setup.exe.sha256) |
+| Linux amd64 | [Debian package](https://github.com/maciekb/pasmo/releases/download/v0.1.0-alpha.1/pasmo_0.1.0-alpha.1_amd64.deb) | [Checksum](https://github.com/maciekb/pasmo/releases/download/v0.1.0-alpha.1/pasmo_0.1.0-alpha.1_amd64.deb.sha256) |
+
+The macOS build is ad hoc signed, not Developer ID signed or notarized, and Gatekeeper may block it. The Windows installer is unsigned and may trigger a security warning. Do not bypass operating system protections. See the [installation and verification guide](docs/user-guide.md#installation) before installing.
 
 ## Try it without hardware
 

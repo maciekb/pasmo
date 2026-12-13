@@ -4,7 +4,14 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
-First prerelease target: `v0.1.0-alpha.1`. See [compatibility](README.md#compatibility) for the combinations tested on physical devices.
+### Added
+
+- View build information, copy diagnostics and manually check for updates in About pasmo.
+- Generate a CycloneDX software bill of materials and attest each release package on GitHub.
+
+## [0.1.0-alpha.1] - 2026-12-13
+
+First prerelease. See [compatibility](README.md#compatibility) for the combinations tested on physical devices.
 
 ### Added
 
@@ -19,4 +26,5 @@ First prerelease target: `v0.1.0-alpha.1`. See [compatibility](README.md#compati
 - Escape now cancels the active confirmation before closing a local, imported or online preview. It leaves editor drafts intact.
 - Delete and overwrite confirmations use the same higher-contrast text as other destructive actions.
 
-[Unreleased]: https://github.com/maciekb/pasmo/commits/main/
+[Unreleased]: https://github.com/maciekb/pasmo/compare/v0.1.0-alpha.1...main
+[0.1.0-alpha.1]: https://github.com/maciekb/pasmo/releases/tag/v0.1.0-alpha.1

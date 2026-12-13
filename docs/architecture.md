@@ -12,6 +12,7 @@ pasmo is one desktop process. The GPUI window owns presentation state. A Tokio r
 | PEQ graph, keyboard input and draft state | [editor.rs](../crates/pasmo/src/editor.rs) |
 | Local library, file dialogs, previews and replacement confirmation | [library.rs](../crates/pasmo/src/library.rs) |
 | Single instance, settings, tray, native menus and login items | [platform.rs](../crates/pasmo/src/platform.rs) |
+| Build diagnostics, licenses and manual GitHub release checks | [about.rs](../crates/pasmo/src/about.rs) |
 | Device types, endpoints, transport interface and errors | [pasmo-core](../crates/pasmo-core/src/lib.rs) |
 | Target selection, validation, readback and partial results | [session.rs](../crates/pasmo-core/src/session.rs) |
 | Filter response and file or catalog formats | [peq.rs](../crates/pasmo-core/src/peq.rs), [profiles.rs](../crates/pasmo-core/src/profiles.rs) |

@@ -208,9 +208,13 @@ In the local macOS 0.1.0 ZIP, the MIT license matched the project file and all 5
 
 These are packaging checks, not a legal review. In particular, `seahash` 4.1.0 supplied author names and an MIT declaration but no copyright line. Check upstream attribution before publication and audit the Windows and Linux packages separately.
 
+### Published alpha.1 packages
+
+Anonymous downloads of the three [alpha.1 packages](https://github.com/maciekb/pasmo/releases/tag/v0.1.0-alpha.1) matched their SHA-256 files. On Apple Silicon the isolated macOS installation launched offline and restored the language and a saved 32 Hz, +2 dB profile after relaunch. Removing the app left the profile intact. The ad hoc signature passed local verification; this was not a Gatekeeper or notarization test. The Windows archive passed an integrity check and the Debian archive contained the executable and udev rules. Neither archive check establishes installation or hardware compatibility.
+
 ## Release checklist
 
-- [ ] Update the [changelog](../CHANGELOG.md) and verify the tag matches the tested version. Mark `v0.1.0-alpha.1` as a prerelease, not the latest stable build.
+- [ ] Update the [changelog](../CHANGELOG.md), verify the signed tag against the reviewed commit and check the draft's notes, checksums, attestations and prerelease status before publication.
 - [ ] Verify checksums on clean macOS, Windows and Linux hosts. Install and launch offline, save a profile, quit, upgrade in place and verify the profile and language survive. For a first release use an earlier development build as the baseline. Uninstall, check that the app and launcher are gone and record whether preferences remain.
 - [ ] On physical Windows and Linux machines, record the OS, app version, device, firmware, connection and result for each hardware check. Do not infer device support from CI.
 - [ ] Run the remote CI matrix. Sign the macOS app with the publisher's identity before permission testing.

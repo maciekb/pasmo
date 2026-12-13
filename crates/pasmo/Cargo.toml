@@ -12,6 +12,8 @@ async-channel = "2"
 directories = "6"
 notify = "8"
 pasmo-core = { path = "../pasmo-core" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
