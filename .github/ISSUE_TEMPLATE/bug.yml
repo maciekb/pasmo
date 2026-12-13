@@ -1,0 +1,44 @@
+name: Bug report
+description: Report unexpected behavior in pasmo.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. Use English and omit identifiers, addresses, secrets and personal paths. Use the repository security policy for sensitive reports. Do not repeat an uncertain write.
+  - type: input
+    id: version
+    attributes:
+      label: pasmo version or commit
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system, version and architecture
+    validations:
+      required: true
+  - type: input
+    id: context
+    attributes:
+      label: Offline or connected
+      description: If connected, include model, firmware and connection type.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce safely
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Observed behavior
+    validations:
+      required: true

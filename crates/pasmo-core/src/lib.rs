@@ -1,0 +1,156 @@
+//! Device operations independent of the desktop event loop.
+use serde::{Deserialize, Serialize};
+
+mod ble;
+mod classic;
+mod gaia;
+mod k17;
+pub mod peq;
+pub mod profiles;
+pub mod session;
+mod usb;
+
+/// Enumerate one transport only. In particular, USB never requests Bluetooth access.
+pub async fn scan(route: Route) -> Result<Vec<Endpoint>, Error> {
+    match route {
+        Route::Usb => usb::scan().await,
+        Route::Ble => ble::scan().await,
+        Route::Classic => classic::scan().await,
+        Route::Serial => k17::scan().await,
+        Route::Lan => Err(Error::Unsupported),
+    }
+}
+
+impl Endpoint {
+    async fn open(&self) -> Result<Box<dyn Link>, Error> {
+        match self.route {
+            Route::Usb => usb::open(self).await,
+            Route::Ble => ble::open(self).await,
+            Route::Classic => classic::open(self).await,
+            Route::Serial | Route::Lan => k17::open(self).await,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum Model {
+    Btr17,
+    Btr15,
+    Btr13,
+    Btr7,
+    Eh11,
+    K17,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum Route {
+    Usb,
+    Ble,
+    Classic,
+    Serial,
+    Lan,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Endpoint {
+    /// A transport locator, not necessarily a permanent device identity.
+    pub id: String,
+    pub name: String,
+    pub model: Model,
+    pub route: Route,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum Field {
+    Preset,
+    Eq,
+    Firmware,
+    Preamp,
+    Band(u8),
+    Volume,
+    Gain,
+    Balance,
+    Filter,
+    Battery,
+    Codec,
+    Input,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Value {
+    Number(i32),
+    Flag(bool),
+    Band(Band),
+    Firmware(u8, u8),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Shape {
+    Peak,
+    LowShelf,
+    HighShelf,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Band {
+    pub hz: u32,
+    /// Tenths of a decibel.
+    pub gain: i16,
+    /// Hundredths of Q.
+    pub q: u16,
+    pub shape: Shape,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Profile {
+    /// Tenths of a decibel.
+    pub preamp: i16,
+    pub bands: Vec<Band>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum Error {
+    #[error("Unsupported operation")]
+    Unsupported,
+    #[error("Device disconnected")]
+    Disconnected,
+    #[error("Device did not respond in time")]
+    Timeout,
+    #[error(
+        "BTR17 is not returning EQ data. If the device shows EQ OFF, select Bypass or a preset on the device and reconnect."
+    )]
+    EqUnavailable,
+    #[error("Invalid device response")]
+    InvalidReply,
+    #[error("Access denied")]
+    Denied,
+    #[error("Bluetooth adapter unavailable")]
+    NoAdapter,
+    #[error("Device rejected the request")]
+    Rejected,
+    #[error("An operation is already in progress")]
+    Busy,
+    #[error("Cancelled")]
+    Cancelled,
+    #[error("The device or preset has changed")]
+    Stale,
+    #[error("Value outside the supported range")]
+    InvalidValue,
+    #[error("Write outcome unknown. Refresh before editing.")]
+    UnknownOutcome,
+    #[error("The setting changed on the device. Refresh before editing.")]
+    Conflict,
+    #[error("Device unavailable")]
+    Unavailable,
+}
+
+/// One ordered conversation with a device. A successful send is not a readback.
+#[async_trait::async_trait]
+trait Link: Send {
+    async fn read(&mut self, field: Field) -> Result<Value, Error>;
+    /// Adapters that address a slot or reread it internally must use the
+    /// checked target, never a new slot discovered during the transaction.
+    async fn write(&mut self, field: Field, value: Value, preset: Option<i32>)
+    -> Result<(), Error>;
+    async fn close(&mut self) {}
+}

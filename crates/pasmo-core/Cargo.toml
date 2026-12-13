@@ -1,0 +1,40 @@
+[package]
+name = "pasmo-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+async-trait = "0.1"
+thiserror = "2"
+tokio.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+hidapi = { version = "2.6.7", features = ["macos-shared-device"] }
+btleplug = "0.13.5"
+uuid = "1"
+futures-util = "0.3"
+serialport = "4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+quick-xml = "0.38"
+base64 = "0.22"
+aes = "0.8"
+ecb = { version = "0.1", features = ["alloc"] }
+rsa = "0.9"
+rand = "0.8"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bluer = { version = "0.17", features = ["bluetoothd", "rfcomm"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Devices_Bluetooth"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSObject", "NSString", "NSArray", "NSDate", "NSRunLoop"] }

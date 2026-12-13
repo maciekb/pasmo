@@ -1,0 +1,46 @@
+name: Device compatibility
+description: Share a successful or unsuccessful device test.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. Use English and omit identifiers, addresses, secrets and personal paths. Use the repository security policy for sensitive reports. Do not repeat an uncertain write.
+  - type: input
+    id: version
+    attributes:
+      label: pasmo version or commit
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system, version and architecture
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Device model
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: Firmware version
+      description: Specify the firmware for this connection, or enter unknown.
+    validations:
+      required: true
+  - type: input
+    id: connection
+    attributes:
+      label: Connection tested
+      description: USB HID, Bluetooth LE, Bluetooth Classic, USB serial or LAN.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Actions and results
+      description: Separate discovery, reads and any already completed writes and readbacks. Note what was not tested.
+    validations:
+      required: true

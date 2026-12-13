@@ -1,0 +1,2 @@
+# Grant only the active seat user access to the matching USB HID nodes.
+SUBSYSTEM=="hidraw", KERNEL=="hidraw*", ATTRS{idVendor}=="2972", ATTRS{product}=="FIIO BTR1[357]", TAG+="uaccess"

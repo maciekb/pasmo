@@ -1,0 +1,52 @@
+# Architecture
+
+pasmo is one desktop process. The GPUI window owns presentation state. A Tokio runtime executes device operations and online catalog requests. There is no background audio engine, separate daemon or local HTTP server.
+
+## Where changes belong
+
+| Responsibility | Entry point |
+| --- | --- |
+| Startup, navigation, command dispatch, offline working copy | [main.rs](../crates/pasmo/src/main.rs) |
+| Status messages rendered in the selected GUI language | [message.rs](../crates/pasmo/src/message.rs) |
+| Scanning, device controls and human-readable errors | [device.rs](../crates/pasmo/src/device.rs) |
+| PEQ graph, keyboard input and draft state | [editor.rs](../crates/pasmo/src/editor.rs) |
+| Local library, file dialogs, previews and replacement confirmation | [library.rs](../crates/pasmo/src/library.rs) |
+| Single instance, settings, tray, native menus and login items | [platform.rs](../crates/pasmo/src/platform.rs) |
+| Device types, endpoints, transport interface and errors | [pasmo-core](../crates/pasmo-core/src/lib.rs) |
+| Target selection, validation, readback and partial results | [session.rs](../crates/pasmo-core/src/session.rs) |
+| Filter response and file or catalog formats | [peq.rs](../crates/pasmo-core/src/peq.rs), [profiles.rs](../crates/pasmo-core/src/profiles.rs) |
+
+## From a draft to a confirmed value
+
+`Editor` holds a confirmed profile, a numeric draft and the entered text for each band. Only valid values update the numeric draft. Selecting another band preserves invalid text; that band cannot be applied until the input is corrected or cancelled. Applying a field emits an `Edit`. Offline, `Desktop` updates its working copy. Online, it dispatches a `Command::Set` with the revision of the active `Snapshot`. The view never builds a device frame.
+
+`Desktop` lends the `Session` to one task at a time. While idle and connected, it probes every eight seconds. A user command arriving during a probe can run only if the probe succeeded and the state did not change. The UI blocks additional submits while a write is pending. Closing to the tray preserves the session. Quitting waits for an outstanding session operation before disconnecting.
+
+When a BTR17 preset changes mid-read, pasmo discards the incomplete bank and makes one fresh read after 500 ms. If the selection is still moving, editing stays locked and the next idle probe reads both linked banks again. A stable disagreement, failed write or lost confirmation does not qualify for automatic recovery. When a probe finishes without a change, the window updates its connection controls without replacing the draft.
+
+If a BLE request fails because the peripheral is no longer available, the transport reports a lost connection, not a preset change. The session drops the failed route and selects the linked USB connection, if present. Its cached settings remain read-only until an explicit refresh succeeds. This does not retry the failed operation.
+
+For a hardware edit, `Session`:
+
+1. Rejects a stale revision, a blocked session or a disagreement between linked presets. It checks the requested field against the capabilities of the active connection.
+2. Rechecks the preset and compares the live field with the snapshot. BTR17 band and preamp writes target the **current** preset without carrying its ID, so the session checks the slot again just before writing. These checks reduce risk but cannot make the operation atomic with front-panel input.
+3. Skips a value that already matches. Otherwise it sends one write and reads back the field on the same connection. Sending a frame or receiving an acknowledgement is not enough.
+4. Compares the reply with the expected device representation and rechecks the preset. A preset change requires a fresh snapshot. Only confirmed state reaches the editor.
+
+`Command::Replace` validates the complete ten-band BTR17 profile before processing the preamp and bands in order. `Session::verified()` reports completed fields if a later step fails. A lost confirmation can leave a change on the device. Never retry automatically, roll back blindly or replay through a linked connection. See the [failure recovery instructions](user-guide.md#if-a-write-fails).
+
+## Device-specific constraints
+
+- [USB HID](../crates/pasmo-core/src/usb.rs) uses a dedicated blocking worker per connection. On macOS, discovery and opening devices share a separate process-lifetime thread. The system HID manager uses the run loop of the thread that first initialized it, even after the last device disconnects. Discovery checks the input and output collection for report 7. Some BTR17 replies have zero sequence and CRC fields. Match the command, length and payload, including the band index. After a timeout, retire the session so a late reply cannot satisfy a new request.
+- A BTR17 on XMOS 1.31 can return preset `0x00` for both factory slot zero and front-panel EQ OFF. Require a live EQ reply when validating that slot. A false EQ flag is a valid response. Bypass (`0xF0`) is readable over USB. After an observed USB slot change, wait 500 ms before reading the curve because the preset ID can change before the DSP bank does. This delay is a client precaution, not a firmware guarantee.
+- [Bluetooth LE](../crates/pasmo-core/src/ble.rs) and [Bluetooth Classic](../crates/pasmo-core/src/classic.rs) are distinct transports. [GAIA](../crates/pasmo-core/src/gaia.rs) handles protocol framing. Discover services after connecting instead of relying solely on advertisements. BTR17 BLE requests discard notifications already queued before transmission. Those packets cannot be replies to the new request, even if the command matches. The EH11 uses its own BLE protocol.
+- A BTR17 USB and BLE link requires explicit user selection. Each route keeps its own firmware and limits. BTR17 band gain normally starts at −12 dB. The −24 dB lower limit requires XMOS 1.34 or newer on USB, or Bluetooth firmware 1.27 or newer on BLE. The preamp stays within ±12 dB. Legacy Classic models support peak filters only.
+- [K17 serial](../crates/pasmo-core/src/k17/serial.rs) and [K17 LAN](../crates/pasmo-core/src/k17/lan.rs) have different slot IDs and value grids. Serial can change a single band. LAN sends a full 31-band bank and must preserve untouched records. Neither route has an independent global preamp.
+
+## Data representation
+
+The core represents frequency in whole Hz, gain and preamp in tenths of a dB, and Q in hundredths. The graph uses a logarithmic 20 Hz to 20 kHz axis and a 48 kHz response calculation. Keep rounding and route limits in the core even when the editor validates inputs.
+
+The library tracks a target revision and a generation for asynchronous requests. A changed target invalidates a preview and its confirmation. An old search result cannot replace a newer one. Import, preview and local persistence do not issue hardware commands. See [Profiles and privacy](user-guide.md#profiles-and-privacy) for the network boundary.
+
+On entry to Profiles, the library checks for offline drafts, including invalid text. A preview compares against applied settings, not those drafts. Loading requires confirmation if it would discard a draft or replace an applied curve that is neither the initial flat curve nor in the local library. Reopening Profiles resets the confirmation.

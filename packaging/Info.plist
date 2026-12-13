@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Find nearby FiiO devices and control their settings over Bluetooth.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Connect to the FiiO K17 at the local address you enter.</string>
+    <key>NSHighResolutionCapable</key><true/>
+</dict></plist>

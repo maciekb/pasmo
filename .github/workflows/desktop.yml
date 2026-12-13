@@ -1,0 +1,45 @@
+name: Desktop
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfontconfig-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev libxcb-xkb-dev libvulkan-dev libudev-dev libdbus-1-dev libssl-dev libzstd-dev clang
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked -p pasmo-core
+      - name: Check GPUI versions
+        shell: bash
+        run: |
+          cargo tree --locked -d > "$RUNNER_TEMP/duplicates.txt"
+          if grep -E '^gpui(-pre|-kit)? v' "$RUNNER_TEMP/duplicates.txt"; then exit 1; fi
+      - run: cargo install cargo-packager --version 0.11.8 --locked
+      - run: python packaging/package.py --debug
+      - if: runner.os == 'Linux'
+        run: |
+          dpkg-deb --info target/debug/*.deb
+          dpkg-deb --contents target/debug/*.deb | grep 70-pasmo.rules
+      - uses: actions/upload-artifact@v6
+        with:
+          name: pasmo-${{ runner.os }}-${{ runner.arch }}
+          if-no-files-found: error
+          path: |
+            target/debug/pasmo-macos.zip
+            target/debug/*.deb
+            target/debug/*setup*.exe
+            target/debug/*installer*.exe

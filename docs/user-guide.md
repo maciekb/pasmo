@@ -1,0 +1,83 @@
+# Using pasmo
+
+Start in **Connections**. If you only want to design a curve, go straight to **Equalizer**. Offline edits do not change the sound coming from your computer. Save the working copy in **Profiles** before quitting.
+
+Use **Tab** and **Shift+Tab** to move between controls. The view scrolls to the focused row. Press **Enter** or **Space** to activate a focused button.
+
+With a screen reader, the **Connect** and link buttons identify the scan result by name, connection and list number. In **Device**, the **−** and **+** buttons include the setting, current value and direction of change. **Equalizer** identifies each band by number. In **Profiles**, preview and delete buttons identify their target, and the arrows are named **Previous page** and **Next page**.
+
+## Connections
+
+These are the routes implemented in the app. For results on specific hardware, see the [verification record](implementation-plan.md#hardware-checks).
+
+| Connection | Models | How to connect |
+| --- | --- | --- |
+| USB HID | BTR13, BTR15, BTR17 | Use a data cable, close other FiiO control apps and choose **USB HID**. |
+| Bluetooth LE | BTR17, EH11 | Wake the device, enable Bluetooth and choose **Bluetooth LE**. Allow access when the system asks. |
+| Bluetooth Classic | BTR7, BTR13, BTR15, BTR17 | Pair the device in system settings first, then scan in pasmo. |
+| K17 USB Serial | K17 | Connect the RS232 USB port, not the USB audio input. Select the matching serial port. |
+| K17 LAN | K17 | Enter the player's IPv4 address on your local network and choose **Connect via LAN**. Close other control clients first. |
+
+For a scan, choose **Connect** next to the correct result. Matching names do not prove that two results are the same device. **Device** becomes available after a successful read. Check the connection, preset and any reported firmware before editing. **Refresh** reads settings again and may discard a draft. **Disconnect** returns to offline editing.
+
+On macOS, the first Bluetooth LE scan may time out while the permission prompt is open. If you grant access, select **Bluetooth LE** again to start a new scan. You do not need to restart pasmo.
+
+On BTR17 you can connect by USB or Bluetooth LE alone. To use both, connect one way, scan the other way and choose **Same unit · link for this session** only if you know both results belong to the same physical unit. Use **Switch connection** to change the active route or **Unlink** to drop the second one. If the presets disagree, editing stops. Linking does not persist after disconnect.
+
+When both connections are linked, apply a change **once** on the active connection. Wait for **Verified by readback**. To check the result through the other connection, choose **Switch connection** and compare the preset and values. Do not apply the same change again.
+
+If the active connection drops while the other one is still linked, pasmo selects the remaining connection and locks editing. Choose **Refresh** and check the preset and curve before editing. For example, if BLE drops while USB stays connected, check that **Device** shows USB HID before refreshing.
+
+Restoring the cable or Bluetooth connection does not recreate the link. In **Connections**, scan for the missing route and choose **Same unit · link for this session** for the same BTR17.
+
+### Changing presets on the BTR17
+
+Changing presets on the device can discard an unapplied draft. After selecting a preset, give pasmo time to read the new curve. If the preset changes during a read, pasmo checks again automatically and keeps editing locked until the readings agree. If a conflict remains, choose **Refresh** and compare the preset and curve before editing. **User 2** and factory preset **2** are different slots.
+
+### BTR17 EQ OFF and Bypass
+
+On the tested BTR17, **EQ OFF** on the device screen stopped EQ reads even though USB still listed the device. Select **Bypass** or an active preset on the device, then reconnect in pasmo. Reconnecting the cable alone did not restore reads. Bypass allows inspection, not editing. The USB EQ switch alone does not tell you whether the device is in **EQ OFF**. In a linked session, USB reported the switch off while BLE reported EQ on and both connections returned the same curve.
+
+## Editing a curve
+
+**Pause playback before changing a preset, toggling EQ, adjusting volume or applying edits.** A device control can change the sound immediately. The draft controls in **Equalizer** work differently:
+
+1. On a BTR device, choose a user preset in **Device**. Factory presets and Bypass protect the curve from edits.
+2. Select a band by number. Drag its point for frequency and gain, or enter values in the fields. Q controls bandwidth. A comma or period works as the decimal separator. `*` marks a changed band and `!` marks invalid input. Switching bands keeps the invalid text. Correct it using the range and step shown below the field, or choose **Cancel band**.
+3. Compare the solid draft with the dashed curve (**Applied** offline, **Confirmed** on hardware). The values next to the buttons include the baseline filter type. For invalid input, the graph keeps the last valid value and lists it below the plot, even if you select another band. This is a calculation at 48 kHz, not a measurement. Releasing a point does not send anything.
+4. Choose **Apply band** for the selected band or **Cancel band** to restore its confirmed values. The preamp has separate apply and cancel buttons where available.
+5. On hardware, wait for **Verified by readback** before making the next change. This confirms the current value, not persistence after power loss.
+
+The graph's screen reader summary gives the frequency and gain ranges, identifies the curves and lists changed bands and preamp changes. Use the numbered band buttons and fields to inspect or edit individual values.
+
+The available controls depend on the route and firmware. A K17 LAN edit sends all 31 bands of the active preset, even when only one band changed. Avoid simultaneous edits from another controller.
+
+### If a write fails
+
+- **Conflict or editing locked:** check the device and preset, then refresh. Compare the fresh values before editing again.
+- **Unknown outcome:** do not repeat the write. Reconnect and read the device first. The device may have accepted the change before the connection failed.
+- **Partial replacement:** note which fields were verified. A profile is applied in steps, not as one reversible transaction. Read the device again before deciding what remains to be changed.
+
+## Profiles and privacy
+
+**Profiles** works with the offline editor and BTR17. Saving or exporting uses the preview if one is open, otherwise the applied settings offline or the confirmed settings on the device. An unapplied edit is not part of that profile. Deleting a different local profile leaves the preview open. Deleting the profile being previewed closes it.
+
+On macOS, the **File** menu opens the same import and export dialogs from any tab and takes you to **Profiles**. Each export command names its source. If no profile is available, import or preview one first.
+
+- **Save profile** stores a local copy. Its confirmation clears when you edit the name or change the source. Names can use up to 256 UTF-8 bytes. If that name already holds a different curve, review the name and choose **Confirm overwrite** or **Cancel**. To remove a local copy, choose **Delete…**, check the name and choose **Confirm delete** or **Cancel**. Neither action changes the device.
+- **Import** opens a preview of a UTF-8 Equalizer APO parametric text file or FiiO DSP XML file, up to 1 MiB. Use **Export text** or **Export XML** to share a profile. Text files use decimal points, a `Preamp:` line and consecutively numbered `ON` filters (`PK`, `LSC`, `HSC`).
+- After import, check the file name above the differences. **Close preview** or **Escape** in Profiles returns Save and Export to the applied or confirmed settings without changing your draft.
+- Import errors, export errors and export confirmations stay visible at the top of **Profiles** as you scroll. If another import fails, the error identifies the preview still in use. Changing the source clears the previous export confirmation.
+- **Export text** ignores the profile name. **Export XML** accepts a name of up to 256 UTF-8 bytes. If the name is too long, shorten it in **Name** and try again.
+- **AutoEq** downloads the index from GitHub and filters it locally. Preview downloads the selected file. **Community** sends the query to FiiO. Leave it empty to browse.
+- **Preview** compares the applied or confirmed settings with the profile, not with your draft. In the online catalog, differences appear under the selected result. **Close preview**, a new search, a page change or switching catalogs closes that online preview.
+- Offline, choose **Load into editor**. If loading would discard unsaved work, choose **Cancel** to keep editing or **Discard changes and load** to replace it. A draft can be lost even when the preview matches the applied settings.
+- On a writable BTR17 preset, review all ten bands and the preamp, then choose **Replace hardware profile** and confirm. Save a copy of the original first.
+
+Local preferences and profiles live in `settings.json` and `library.json` in the [application configuration directory](development.md#local-data). If pasmo cannot read the library or detects an external change, it blocks local saves and deletions. Export any unsaved curve before restarting. Back up the file before repairing it.
+
+## Language and window behavior
+
+On first launch pasmo selects Polish for a Polish system locale and English otherwise. The header button names the language you can switch to. The app follows the system's light or dark appearance.
+
+Open **Settings** from the header or the pasmo menu. The shortcut is **Command+,** on macOS and **Ctrl+,** on Windows and Linux. **Close to tray** keeps the session alive when a tray is available. Reopen from the tray, the Dock on macOS, or by launching pasmo again. **Quit pasmo** ends the session. **Start at login** is opt-in and may require approval in system settings.

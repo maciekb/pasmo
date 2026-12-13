@@ -1,0 +1,16 @@
+/target/
+/dist/
+/packaging/macos-identity.local
+.DS_Store
+.env
+.env.*
+!.env.example
+.direnv/
+*.p12
+*.pfx
+*.pem
+*.key
+*.p8
+*.mobileprovision
+*.provisionprofile
+*.keychain-db
