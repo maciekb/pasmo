@@ -1,4 +1,4 @@
-use super::super::{ImportError, MAX_FILE, import, parse, text};
+use super::super::{ImportError, import, parse, text};
 use super::ControlExportError;
 use crate::{Band, Profile, Shape::*};
 
@@ -30,7 +30,6 @@ fn edition_xs() -> Profile {
 
 #[test]
 fn control_copy_and_indexed_edit_preserve_other_bytes() {
-    // PASM-25: copy the original bytes and patch only the applied field by XML index.
     let input = format!("\u{feff}{}", CONTROL.replace('\n', "\r\n"));
     let imported = import(input.as_bytes()).unwrap();
     let mut expected = edition_xs();
@@ -63,7 +62,6 @@ fn control_copy_and_indexed_edit_preserve_other_bytes() {
 
 #[test]
 fn control_rename_is_explicit_and_counts_utf8_bytes() {
-    // PASM-25: the XML name does not share the library name or lose entity/spelling information.
     let imported = import(CONTROL.as_bytes()).unwrap();
     let control = imported.control.unwrap();
     assert_eq!(control.name(), " Łódź & <A> \"Q\" 'é' ");
@@ -127,7 +125,6 @@ fn control_rename_is_explicit_and_counts_utf8_bytes() {
 
 #[test]
 fn layout_and_version_do_not_substitute_for_each_other() {
-    // PASM-25: identify the DSP layout without converting raw values to a Profile.
     assert!(matches!(import(DSP.as_bytes()), Err(ImportError::Dsp)));
     for conflict in [
         DSP.replace("version=\"1.0\">", "version=\"0.0.1\">"),
@@ -155,24 +152,23 @@ fn layout_and_version_do_not_substitute_for_each_other() {
 
 #[test]
 fn control_rejects_bad_structure_and_nonrepresentable_values() {
-    // PASM-25: do not normalize malformed XML, try another layout or round Control values.
     let variants = [
         ("index=\"0\"", "index=\"1\""),
         ("index=\"0\"", "index=\"10\""),
         ("index=\"0\"", "index=\"+0\""),
-        ("index=\"0\"", "index=\"0\"index=\"1\""),
+        ("<eq index=\"0\">", "<eq index=\"0\"xml:lang=\"en\">"),
         ("<eq index=\"0\">", "<eq index=\"0\" bad=\"<\">"),
         ("name=\"type\">1", "name=\"type\">4"),
         ("name=\"freq\">105", "name=\"frequency\">105"),
-        ("name=\"freq\">105", "name=\"freq\">0"),
-        ("name=\"q\">0.70", "name=\"q\">0"),
-        ("<eqList>", "<unused><eqList>"),
         ("<eqList>", "<eqList bogus=\"&invalid;\">"),
         ("&amp;", "&#x1F;"),
         ("&amp;", "&missing;"),
         ("&amp;", "&bad"),
         ("&amp;", "]]>"),
-        ("standalone=\"yes\"", "standalone=\"yes\"x=\"y\""),
+        (
+            "encoding=\"UTF-8\" standalone",
+            "encoding=\"UTF-8\"standalone",
+        ),
         (
             "<FiiO_DSP",
             "<!DOCTYPE FiiO_DSP [<!ENTITY x 'test'>]><FiiO_DSP",
@@ -193,6 +189,25 @@ fn control_rejects_bad_structure_and_nonrepresentable_values() {
             "accepted {invalid}"
         );
     }
+    let misplaced_list = CONTROL
+        .replace("<eqList>", "<wrapper><eqList>")
+        .replace("</eqList>", "</eqList></wrapper>");
+    assert!(matches!(
+        import(misplaced_list.as_bytes()),
+        Err(ImportError::Xml(_))
+    ));
+    for (from, to) in [
+        ("name=\"freq\">105", "name=\"freq\">105.5"),
+        ("name=\"freq\">105", "name=\"freq\">4294967296"),
+        ("name=\"freq\">105", "name=\"freq\">0"),
+        ("name=\"q\">0.70", "name=\"q\">0"),
+    ] {
+        let input = CONTROL.replacen(from, to, 1);
+        assert!(
+            matches!(import(input.as_bytes()), Err(ImportError::XmlNumber)),
+            "accepted {to}"
+        );
+    }
     let invalid_utf8 = CONTROL
         .as_bytes()
         .iter()
@@ -204,22 +219,18 @@ fn control_rejects_bad_structure_and_nonrepresentable_values() {
 
 #[test]
 fn control_enforces_file_and_record_boundaries() {
-    // PASM-25: include the BOM and other untouched bytes in the file limit.
-    let exact = format!("{CONTROL}{}", " ".repeat(MAX_FILE - CONTROL.len()));
-    let imported = import(exact.as_bytes()).unwrap();
+    const LIMIT: usize = 1_048_576;
+    let mut exact = format!("\u{feff}{CONTROL}").into_bytes();
+    exact.resize(LIMIT, b' ');
+    let imported = import(&exact).unwrap();
     let control = imported.control.unwrap();
-    assert_eq!(
-        control.export(&imported.profile, None).unwrap().len(),
-        MAX_FILE
-    );
+    assert_eq!(control.export(&imported.profile, None).unwrap(), exact);
     assert_eq!(
         control.export(&imported.profile, Some(&"Ł".repeat(128))),
         Err(ControlExportError::TooLarge)
     );
-    assert!(matches!(
-        import((exact + " ").as_bytes()),
-        Err(ImportError::TooLarge)
-    ));
+    exact.push(b' ');
+    assert!(matches!(import(&exact), Err(ImportError::TooLarge)));
 
     let (begin, rest) = CONTROL.split_once("<eqList>").unwrap();
     let (bands, end) = rest.split_once("</eqList>").unwrap();

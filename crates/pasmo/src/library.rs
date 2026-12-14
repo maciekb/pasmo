@@ -53,11 +53,16 @@ fn library_path() -> anyhow::Result<PathBuf> {
         .join("library.json"))
 }
 
-fn read_bounded(path: &Path, limit: u64) -> anyhow::Result<Vec<u8>> {
+fn read_through_limit(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     fs::File::open(path)?
         .take(limit + 1)
         .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn read_bounded(path: &Path, limit: u64) -> anyhow::Result<Vec<u8>> {
+    let bytes = read_through_limit(path, limit)?;
     anyhow::ensure!(bytes.len() as u64 <= limit, "File is too large");
     Ok(bytes)
 }
@@ -285,8 +290,15 @@ impl Library {
             || self.hardware != hardware
             || self.writable != writable
         {
+            let keep_name = self.preview.is_none() && control.is_some() && same_control;
+            let name = if keep_name {
+                self.xml_name.take()
+            } else {
+                None
+            };
             self.has_offline_draft = false;
             self.clear_preview();
+            self.xml_name = name;
             self.generation = self.generation.wrapping_add(1);
             self.busy = false;
         } else if self.language == language {
@@ -633,10 +645,10 @@ impl Library {
                 match result {
                     Ok(Ok(Some(paths))) => {
                         if let Some(path) = paths.first() {
-                            match read_bounded(path, MAX_FILE)
+                            match read_through_limit(path, MAX_FILE)
                                 .map_err(|_| Message::ImportFailed(
-                                    "Import failed. Check file permissions and the 1 MiB size limit.",
-                                    "Import nie powiódł się. Sprawdź uprawnienia do pliku i limit rozmiaru 1 MiB.",
+                                    "Import failed. Check that the selected file is readable.",
+                                    "Import nie powiódł się. Sprawdź, czy można odczytać wybrany plik.",
                                 ))
                                 .and_then(|bytes| profiles::import(&bytes).map_err(Message::ImportFormat))
                             {
@@ -1394,7 +1406,16 @@ mod tests {
     #[test]
     fn deleting_another_row_keeps_the_preview_as_the_export_source() {
         for removed in 0..3 {
-            let mut items = vec![saved("A", 0), saved("B", 10), saved("C", 20)];
+            let mut items = [("Flat", 0), ("Boost 1 dB", 10), ("Boost 2 dB", 20)]
+                .into_iter()
+                .map(|(name, preamp)| SavedProfile {
+                    name: name.into(),
+                    profile: Profile {
+                        preamp,
+                        ..Profile::flat()
+                    },
+                })
+                .collect::<Vec<_>>();
             let preview = Preview {
                 profile: items[1].profile.clone(),
                 local: Some(1),
@@ -1416,7 +1437,7 @@ mod tests {
             } else {
                 let preview = remaining.unwrap();
                 let row = &items[preview.local.unwrap()];
-                assert_eq!(row.name, "B");
+                assert_eq!(row.name, "Boost 1 dB");
                 assert_eq!(preview.profile.preamp, 10);
                 assert_eq!(row.profile, preview.profile);
             }

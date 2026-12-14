@@ -563,9 +563,10 @@ fn control(input: &str, root: &Element) -> Result<ImportedProfile> {
         let [kind, hz, gain, q] = fields[..] else {
             unreachable!()
         };
-        let hz = super::hz(hz.scalar()?.trim_matches(xml_space))?;
+        let hz =
+            super::hz(hz.scalar()?.trim_matches(xml_space)).map_err(|_| ImportError::XmlNumber)?;
         let quality = number::<u16>(q, 2)?;
-        ensure!(hz > 0 && quality > 0, "frequency and Q must be positive");
+        ensure!(quality > 0, ImportError::XmlNumber);
         bands.push(Band {
             shape: shape(kind.scalar()?.trim_matches(xml_space))?,
             hz,
