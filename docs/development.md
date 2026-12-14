@@ -33,6 +33,13 @@ For a draft, first complete the [release checklist](implementation-plan.md#relea
 
 Dependabot checks Cargo and GitHub Actions weekly. Review pinned actions first, then general dependencies, formats, transports and cryptography, and finally GPUI. Require all platform checks for each change. Exercise file round trips for format updates, protocol fixtures and authorized hardware checks for transport changes, and both languages and themes for GPUI. Review AES with ECB and RSA with its random number provider when their API versions change. Keep external actions pinned to full commit hashes with version comments.
 
+### Offline draft regression check
+
+1. In a fresh offline session, save the flat curve in **Profiles**. In **Equalizer**, replace the gain with `x` without applying it.
+2. Start a scan in **Connections** and open **Profiles** while the scan is still running. Stay there until it finishes. Do not connect to a device.
+3. Preview the saved curve. Even though it matches the applied settings, **Load into editor** must ask for confirmation. Choose **Cancel** and check that **Equalizer** still shows `x`.
+4. Repeat with invalid preamp text and with a valid unapplied gain. Only **Discard changes and load** should restore the saved values. With no draft, the same flat profile should load immediately.
+
 ## Localization
 
 Project text is English. The app GUI supports English and Polish. Keep translations in `crates/pasmo/src`, including native menus, accessibility labels, status messages and validation errors. The core returns values and English diagnostics. Never translate serialized keys, protocol identifiers, file format tokens, user names or catalog entries.
