@@ -255,7 +255,7 @@ fn control_enforces_file_and_record_boundaries() {
 
 #[test]
 fn autoeq_text_conversion_keeps_the_curve_without_an_xml_source() {
-    // PASM-25 regression: use the real Equalizer APO profile, not the XML writer as an oracle.
+    // The pinned AutoEq result is independent of the XML writer.
     let imported = import(APO.as_bytes()).unwrap();
     let expected = edition_xs();
     assert_eq!(imported.profile, expected);
