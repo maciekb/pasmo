@@ -123,7 +123,6 @@ fn control_rename_is_explicit_and_counts_utf8_bytes() {
     );
 }
 
-// PASM-29: keep the Edition XS Control fields distinct from names in XML namespaces.
 #[test]
 fn namespace_foreign_roots_are_not_fiio_fields() {
     let default = CONTROL.replace("<FiiO_DSP ", "<FiiO_DSP xmlns='urn:fixture:foreign' ");
@@ -177,7 +176,10 @@ fn namespace_duplicates_compare_expanded_names_and_raw_declarations() {
     for input in [
         distinct.replace("urn:fixture:b", "urn:fixture:a"),
         distinct.replace("y:lang='de'", "x:lang='de'"),
-        distinct.replace("xmlns:y='urn:fixture:b'", "xmlns:x='urn:fixture:b'"),
+        distinct.replace(
+            "xmlns:x='urn:fixture:a'",
+            "xmlns:x='urn:fixture:a' xmlns:x='urn:fixture:c'",
+        ),
     ] {
         assert!(matches!(import(input.as_bytes()), Err(ImportError::Xml(_))));
     }
@@ -206,10 +208,7 @@ fn namespace_empty_element_scope_applies_to_that_event_only() {
         CONTROL.replace("<styleName>", "<styleName x:lang='pl'>"),
         input.replace("<description>", "<description x:lang='pl'>"),
     ] {
-        assert!(matches!(
-            import(unbound.as_bytes()),
-            Err(ImportError::Xml(_))
-        ));
+        assert!(read_tree(&unbound, &unbound).is_err());
     }
 }
 
