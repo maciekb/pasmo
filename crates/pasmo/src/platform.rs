@@ -320,7 +320,7 @@ impl Integration {
         }
     }
 
-    pub fn translate(&self, source: Option<&str>, cx: &App) {
+    pub fn translate(&self, source: Option<&str>, control: bool, cx: &App) {
         let l = Language(self.prefs.polish);
         if let Some(tray) = &self.tray {
             tray.translate(l);
@@ -351,7 +351,15 @@ impl Integration {
                 MenuItem::separator(),
                 MenuItem::action(export(l.tr("text", "tekst")), ExportText)
                     .disabled(source.is_none()),
-                MenuItem::action(export("XML"), ExportXml).disabled(source.is_none()),
+                MenuItem::action(
+                    export(if control {
+                        l.tr("source XML", "źródłowy XML")
+                    } else {
+                        l.tr("new XML", "nowy XML")
+                    }),
+                    ExportXml,
+                )
+                .disabled(source.is_none()),
             ]),
         ]);
     }

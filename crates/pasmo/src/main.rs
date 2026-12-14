@@ -7,6 +7,8 @@ mod library;
 mod message;
 mod platform;
 
+use std::sync::Arc;
+
 use editor::{Edit, Editor, Limits};
 use gpui_kit::component::{
     button::*,
@@ -19,6 +21,7 @@ use library::{Library, Replace};
 use message::{Message, Operation};
 use pasmo_core::{
     Endpoint, Error, Field, Model, Profile, Route, Value,
+    profiles::ControlDocument,
     session::{Command, Session, State},
 };
 use tokio::runtime::Handle;
@@ -190,6 +193,7 @@ struct Desktop {
     invalid_address: bool,
     message: Option<Message>,
     offline: Profile,
+    offline_control: Option<Arc<ControlDocument>>,
     editor: Entity<Editor>,
     library: Entity<Library>,
 }
@@ -232,10 +236,12 @@ impl Desktop {
         .detach();
         let mut menu = None;
         cx.observe(&library, move |this, library, cx| {
-            let source = library.read(cx).export_source_label();
-            let state = (this.language, source);
+            let library = library.read(cx);
+            let source = library.export_source_label();
+            let control = library.control_source().is_some();
+            let state = (this.language, source, control);
             if menu != Some(state) {
-                this.integration.translate(source, cx);
+                this.integration.translate(source, control, cx);
                 menu = Some(state);
             }
             if this.page == Page::Library {
@@ -264,6 +270,9 @@ impl Desktop {
                 }
             } else if event.stamp == 0 {
                 this.offline = event.profile.clone();
+                this.offline_control = event.control.clone();
+                this.library
+                    .update(cx, |library, _| library.clear_preview());
                 this.page = Page::Equalizer;
                 this.reload(None, window, cx);
             }
@@ -305,6 +314,7 @@ impl Desktop {
             endpoints: Vec::new(),
             message: None,
             offline: Profile::flat(),
+            offline_control: None,
             editor,
             library,
             address,
@@ -344,7 +354,19 @@ impl Desktop {
             _ => (None, false),
         };
         self.library.update(cx, |library, cx| {
-            library.configure(self.language, target, hardware, writable && !blocked, cx)
+            let control = if hardware {
+                None
+            } else {
+                self.offline_control.clone()
+            };
+            library.configure(
+                self.language,
+                target,
+                control,
+                hardware,
+                writable && !blocked,
+                cx,
+            )
         });
         cx.notify();
     }
@@ -359,6 +381,7 @@ impl Desktop {
             max_q: 800,
             q_step: 1,
             peak_only: false,
+            exact_decimal: self.state.active.is_none() && self.offline_control.is_some(),
         };
         let profile = match &self.state.active {
             None => Some(self.offline.clone()),
