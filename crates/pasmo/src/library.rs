@@ -866,6 +866,21 @@ impl Render for Library {
             } else {
                 l.tr("Preview", "Podgląd")
             };
+            let preview = Self::preview_button(
+                ("local-preview", index),
+                expanded,
+                window,
+                cx,
+                move |this, cx| {
+                    if let Some(item) = this.items.get(index) {
+                        let profile = item.profile.clone();
+                        this.show_preview(profile, None, cx);
+                        if let Some(preview) = &mut this.preview {
+                            preview.local = Some(index);
+                        }
+                    }
+                },
+            );
             let row = focus_row(
                 ("local-row", index),
                 h_flex()
@@ -875,22 +890,9 @@ impl Render for Library {
                     .items_center()
                     .child(div().flex_1().min_w_0().child(item.name.clone()))
                     .child(
-                        Button::new(("local-preview", index))
+                        preview
                             .label(action)
-                            .aria_expanded(expanded)
-                            .accessibility_label(format!("{}: {}", action, item.name))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if expanded {
-                                    this.clear_preview();
-                                    cx.notify();
-                                } else if let Some(item) = this.items.get(index) {
-                                    let profile = item.profile.clone();
-                                    this.show_preview(profile, None, cx);
-                                    if let Some(preview) = &mut this.preview {
-                                        preview.local = Some(index);
-                                    }
-                                }
-                            })),
+                            .accessibility_label(format!("{}: {}", action, item.name)),
                     )
                     .child(
                         Button::new(("local-delete", index))
@@ -1004,20 +1006,19 @@ impl Render for Library {
                     .items_center()
                     .child(div().flex_1().min_w_0().child(title))
                     .child(
-                        Button::new(("online-preview", index))
-                            .label(action)
-                            .aria_expanded(expanded)
-                            .when(expanded, |button| button.secondary())
-                            .accessibility_label(preview)
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if expanded {
-                                    this.clear_preview();
-                                    cx.notify();
-                                } else {
-                                    this.fetch(index, cx);
-                                }
-                            })),
+                        Self::preview_button(
+                            ("online-preview", index),
+                            expanded,
+                            window,
+                            cx,
+                            move |this, cx| {
+                                this.fetch(index, cx);
+                            },
+                        )
+                        .label(action)
+                        .when(expanded, |button| button.secondary())
+                        .accessibility_label(preview)
+                        .disabled(self.busy),
                     ),
             );
             view = if expanded {
@@ -1045,6 +1046,33 @@ impl Render for Library {
 }
 
 impl Library {
+    fn preview_button(
+        id: (&'static str, usize),
+        expanded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        open: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Button {
+        let focus = window
+            .use_keyed_state(id, cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        Button::new(id)
+            .aria_expanded(expanded)
+            .track_focus(&focus)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                // GPUI Kit leaves mouse focus on the previous control, which may be
+                // on a hidden page. Anchor Tab here, not when a download finishes.
+                focus.focus(window, cx);
+                if expanded {
+                    this.clear_preview();
+                    cx.notify();
+                } else {
+                    open(this, cx);
+                }
+            }))
+    }
+
     fn local_confirmation(&self, pending: &PendingLocal, cx: &mut Context<Self>) -> Div {
         let l = self.language;
         let (question, name, action) = match pending {

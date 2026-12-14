@@ -35,10 +35,11 @@ Dependabot checks Cargo and GitHub Actions weekly. Review pinned actions first, 
 
 ### Offline draft regression check
 
-1. In a fresh offline session, save the flat curve in **Profiles**. In **Equalizer**, replace the gain with `x` without applying it.
+1. In a fresh offline session, save the flat curve in **Profiles**. In **Equalizer**, replace the gain in band 1 with `x` without applying it. Click band 2.
 2. Start a scan in **Connections** and open **Profiles** while the scan is still running. Stay there until it finishes. Do not connect to a device.
-3. Preview the saved curve. Even though it matches the applied settings, **Load into editor** must ask for confirmation. Choose **Cancel** and check that **Equalizer** still shows `x`.
-4. Repeat with invalid preamp text and with a valid unapplied gain. Only **Discard changes and load** should restore the saved values. With no draft, the same flat profile should load immediately.
+3. Click **Preview** on the saved curve. Without clicking a text field, press **Tab** twice. Focus should move to **Delete…**, then **Load into editor**. At the minimum window size, the view should scroll to show the focused button.
+4. Press **Enter**. Even though the curve matches the applied settings, pasmo must ask for confirmation with **Cancel** focused. Press **Escape**, return to **Equalizer** and check that band 1 still shows `x`.
+5. Repeat with invalid preamp text and with a valid unapplied gain. Only **Discard changes and load** should restore the saved values. With no draft, the same flat profile should load immediately.
 
 ## Localization
 
