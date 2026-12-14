@@ -23,7 +23,7 @@ quick-xml = "0.38"
 base64 = "0.23"
 aes = "0.9"
 ecb = { version = "0.2", features = ["alloc"] }
-rsa = "0.10"
+rsa = { version = "0.10", features = ["pkcs1v15"] }
 rand = "0.10"
 
 [dev-dependencies]
