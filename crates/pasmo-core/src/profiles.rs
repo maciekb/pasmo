@@ -1,12 +1,12 @@
 use std::time::Duration;
 
-use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyInit, block_padding::Pkcs7};
+use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyInit, block_padding::Pkcs7};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
 use quick_xml::{Reader, events::Event};
-use rand::{RngCore, rngs::OsRng};
-use rsa::{Pkcs1v15Encrypt, RsaPublicKey, pkcs8::DecodePublicKey};
+use rand::{TryRng, rngs::SysRng};
+use rsa::{PublicKey, pkcs8::DecodePublicKey};
 use serde_json::{Value, json};
 
 use crate::{Band, Profile, Shape};
@@ -401,14 +401,8 @@ async fn community_search(
     } else {
         json!({"tag":["10-band"], "searchValue":query})
     };
-    let mut random = [0u8; 16];
-    OsRng.fill_bytes(&mut random);
-    let key = random
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    let public = RsaPublicKey::from_public_key_pem(PUBLIC_KEY)?;
-    let envelope = community_envelope(&fields, &key, &public)?;
+    let public = PublicKey::from_public_key_pem(PUBLIC_KEY)?;
+    let (key, envelope) = community_request(&fields, &public)?;
     let endpoint = if browse {
         "get-share-peq"
     } else {
@@ -431,6 +425,10 @@ async fn community_search(
         .await?;
     let outer: Value = serde_json::from_slice(&bounded(response, MAX_INDEX).await?)?;
     let data = community_response(&outer, &key)?;
+    community_entries(&data, browse, page, offset)
+}
+
+fn community_entries(data: &Value, browse: bool, page: u32, offset: usize) -> Result<Vec<Entry>> {
     let records = if browse {
         ensure!(
             data["pageNumber"].as_u64() == Some(page as u64),
@@ -447,11 +445,24 @@ async fn community_search(
         entries.skip(offset).take(PAGE_SIZE).collect()
     })
 }
-fn community_envelope(fields: &Value, key: &str, public: &RsaPublicKey) -> Result<Value> {
+fn community_request(fields: &Value, public: &PublicKey) -> Result<(String, Value)> {
+    let mut random = [0u8; 16];
+    SysRng
+        .try_fill_bytes(&mut random)
+        .map_err(|error| anyhow!("randomness unavailable: {error}"))?;
+    let key = random
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let envelope = community_envelope(fields, &key, public)?;
+    Ok((key, envelope))
+}
+
+fn community_envelope(fields: &Value, key: &str, public: &PublicKey) -> Result<Value> {
     let cipher = ecb::Encryptor::<aes::Aes256>::new_from_slice(key.as_bytes())
         .map_err(|_| anyhow!("invalid cipher key"))?
-        .encrypt_padded_vec_mut::<Pkcs7>(&serde_json::to_vec(fields)?);
-    let wrapped = public.encrypt(&mut OsRng, Pkcs1v15Encrypt, key.as_bytes())?;
+        .encrypt_padded_vec::<Pkcs7>(&serde_json::to_vec(fields)?);
+    let wrapped = public.pkcs1v15_encrypt_with_rng(&mut SysRng, key.as_bytes())?;
     Ok(json!({"cipherSign": STANDARD.encode(wrapped), "cipherText": STANDARD.encode(cipher)}))
 }
 
@@ -460,7 +471,7 @@ fn community_response(outer: &Value, key: &str) -> Result<Value> {
     let encrypted = STANDARD.decode(outer["data"].as_str().context("missing FiiO response")?)?;
     let plain = ecb::Decryptor::<aes::Aes256>::new_from_slice(key.as_bytes())
         .map_err(|_| anyhow!("invalid cipher key"))?
-        .decrypt_padded_vec_mut::<Pkcs7>(&encrypted)
+        .decrypt_padded_vec::<Pkcs7>(&encrypted)
         .map_err(|_| anyhow!("invalid FiiO response encryption"))?;
     Ok(serde_json::from_slice(&plain)?)
 }
@@ -558,14 +569,13 @@ mod tests {
         let fields = json!({"pageNumber": 1, "records": []});
         // AES-256-ECB with PKCS#7, independently generated with OpenSSL.
         let ciphertext = "PkVTl3juGQe0880I18KnCCnWmCDISALU1zYG3iTw9pk=";
-        use rsa::{RsaPrivateKey, pkcs8::DecodePrivateKey};
+        use rsa::{PrivateKey, pkcs8::DecodePrivateKey};
         let private =
-            RsaPrivateKey::from_pkcs8_pem(include_str!("testdata/community-fixture-private.txt"))
+            PrivateKey::from_pkcs8_pem(include_str!("testdata/community-fixture-private.txt"))
                 .unwrap();
-        let public = RsaPublicKey::from_public_key_pem(include_str!(
-            "testdata/community-fixture-public.txt"
-        ))
-        .unwrap();
+        let public =
+            PublicKey::from_public_key_pem(include_str!("testdata/community-fixture-public.txt"))
+                .unwrap();
         let envelope = community_envelope(&fields, key, &public).unwrap();
         assert_eq!(envelope["cipherText"], ciphertext);
         let sign = envelope["cipherSign"].as_str().unwrap();
@@ -573,7 +583,7 @@ mod tests {
         assert_eq!(sign_bytes.len(), 256);
         assert_eq!(STANDARD.encode(&sign_bytes), sign);
         assert_eq!(
-            private.decrypt(Pkcs1v15Encrypt, &sign_bytes).unwrap(),
+            private.pkcs1v15_decrypt(&sign_bytes).unwrap(),
             key.as_bytes()
         );
         assert_eq!(
@@ -587,7 +597,152 @@ mod tests {
         assert!(community_response(&json!({"code": 500, "data": ciphertext}), key).is_err());
         assert!(community_response(&json!({"code": 200}), key).is_err());
         assert!(community_response(&json!({"code": 200, "data": "AAAA"}), key).is_err());
+        // OpenSSL encrypted valid JSON ending in whitespace that is not valid PKCS#7 padding.
+        assert!(
+            community_response(
+                &json!({"code": 200, "data": "yJw1JIxkmjfe4e72i0MHaA=="}),
+                key
+            )
+            .is_err()
+        );
+        assert!(community_response(&json!({"code": 200, "data": ciphertext}), "short").is_err());
+
+        let (generated_key, generated) = community_request(&fields, &public).unwrap();
+        assert_eq!(generated_key.len(), 32);
+        assert!(
+            generated_key
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        let wrapped = STANDARD
+            .decode(generated["cipherSign"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            private.pkcs1v15_decrypt(&wrapped).unwrap(),
+            generated_key.as_bytes()
+        );
+        assert_eq!(
+            community_response(
+                &json!({"code": 200, "data": generated["cipherText"]}),
+                &generated_key
+            )
+            .unwrap(),
+            fields
+        );
+        let embedded = PublicKey::from_public_key_pem(PUBLIC_KEY).unwrap();
+        assert!(community_request(&fields, &embedded).is_ok());
     }
+    #[tokio::test]
+    async fn community_catalog_modes_preview_and_reject_bad_responses() {
+        // Source and MIT license for the adapted AutoEq profile are in testdata/autoeq-license.txt.
+        let record = json!({
+            "styleName": "HIFIMAN Edition XS", "masterGain": -4.8,
+            "eqParamsJson": [
+                {"position":0,"frequency":105,"gain":5.8,"qValue":0.70,"filterType":1},
+                {"position":1,"frequency":87,"gain":-2.8,"qValue":0.33,"filterType":0},
+                {"position":2,"frequency":1896,"gain":4.0,"qValue":1.92,"filterType":0},
+                {"position":3,"frequency":2896,"gain":-3.7,"qValue":3.11,"filterType":0},
+                {"position":4,"frequency":1420,"gain":1.3,"qValue":3.89,"filterType":0},
+                {"position":5,"frequency":10000,"gain":-5.8,"qValue":0.70,"filterType":2},
+                {"position":6,"frequency":5585,"gain":1.7,"qValue":6.00,"filterType":0},
+                {"position":7,"frequency":70,"gain":-0.4,"qValue":2.12,"filterType":0},
+                {"position":8,"frequency":111,"gain":0.4,"qValue":1.64,"filterType":0},
+                {"position":9,"frequency":927,"gain":-0.9,"qValue":6.00,"filterType":0}
+            ]
+        });
+        let expected = Profile {
+            preamp: -48,
+            bands: vec![
+                Band {
+                    hz: 105,
+                    gain: 58,
+                    q: 70,
+                    shape: Shape::LowShelf,
+                },
+                Band {
+                    hz: 87,
+                    gain: -28,
+                    q: 33,
+                    shape: Shape::Peak,
+                },
+                Band {
+                    hz: 1896,
+                    gain: 40,
+                    q: 192,
+                    shape: Shape::Peak,
+                },
+                Band {
+                    hz: 2896,
+                    gain: -37,
+                    q: 311,
+                    shape: Shape::Peak,
+                },
+                Band {
+                    hz: 1420,
+                    gain: 13,
+                    q: 389,
+                    shape: Shape::Peak,
+                },
+                Band {
+                    hz: 10000,
+                    gain: -58,
+                    q: 70,
+                    shape: Shape::HighShelf,
+                },
+                Band {
+                    hz: 5585,
+                    gain: 17,
+                    q: 600,
+                    shape: Shape::Peak,
+                },
+                Band {
+                    hz: 70,
+                    gain: -4,
+                    q: 212,
+                    shape: Shape::Peak,
+                },
+                Band {
+                    hz: 111,
+                    gain: 4,
+                    q: 164,
+                    shape: Shape::Peak,
+                },
+                Band {
+                    hz: 927,
+                    gain: -9,
+                    q: 600,
+                    shape: Shape::Peak,
+                },
+            ],
+        };
+        let key = "0123456789abcdef0123456789abcdef";
+        let public =
+            PublicKey::from_public_key_pem(include_str!("testdata/community-fixture-public.txt"))
+                .unwrap();
+        for (browse, data) in [
+            (true, json!({"pageNumber": 1, "records": [record.clone()]})),
+            (false, json!([record.clone()])),
+        ] {
+            let envelope = community_envelope(&data, key, &public).unwrap();
+            let decoded =
+                community_response(&json!({"code": 200, "data": envelope["cipherText"]}), key)
+                    .unwrap();
+            let entries = community_entries(&decoded, browse, 1, 0).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].name, "HIFIMAN Edition XS");
+            assert_eq!(preview(&entries[0]).await.unwrap(), expected);
+        }
+        assert!(community_entries(&json!({"pageNumber": 2, "records": []}), true, 1, 0).is_err());
+        assert!(community_entries(&json!({"records": []}), false, 1, 0).is_err());
+        let mut malformed = record;
+        malformed["eqParamsJson"][9]["position"] = json!(0);
+        assert!(
+            community_entries(&json!([malformed]), false, 1, 0)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn index_paths_cannot_escape() {
         assert!(index_entry("- [x](./a/../x) by y").is_none());
