@@ -285,18 +285,18 @@ impl Library {
             (None, None) => true,
             _ => false,
         };
-        if self.target != target
-            || !same_control
-            || self.hardware != hardware
-            || self.writable != writable
-        {
+        let target_changed = self.target != target || !same_control || self.hardware != hardware;
+        // A scan changes writability without reloading the editor or its raw text.
+        if target_changed {
+            self.has_offline_draft = false;
+        }
+        if target_changed || self.writable != writable {
             let keep_name = self.preview.is_none() && control.is_some() && same_control;
             let name = if keep_name {
                 self.xml_name.take()
             } else {
                 None
             };
-            self.has_offline_draft = false;
             self.clear_preview();
             self.xml_name = name;
             self.generation = self.generation.wrapping_add(1);
