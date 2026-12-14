@@ -407,13 +407,8 @@ async fn community_search(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    let cipher = ecb::Encryptor::<aes::Aes256>::new_from_slice(key.as_bytes())
-        .map_err(|_| anyhow!("invalid cipher key"))?
-        .encrypt_padded_vec_mut::<Pkcs7>(&serde_json::to_vec(&fields)?);
     let public = RsaPublicKey::from_public_key_pem(PUBLIC_KEY)?;
-    let wrapped = public.encrypt(&mut OsRng, Pkcs1v15Encrypt, key.as_bytes())?;
-    let envelope =
-        json!({"cipherSign": STANDARD.encode(wrapped), "cipherText": STANDARD.encode(cipher)});
+    let envelope = community_envelope(&fields, &key, &public)?;
     let endpoint = if browse {
         "get-share-peq"
     } else {
@@ -435,13 +430,7 @@ async fn community_search(
         .send()
         .await?;
     let outer: Value = serde_json::from_slice(&bounded(response, MAX_INDEX).await?)?;
-    ensure!(outer["code"].as_i64() == Some(200), "FiiO request rejected");
-    let encrypted = STANDARD.decode(outer["data"].as_str().context("missing FiiO response")?)?;
-    let plain = ecb::Decryptor::<aes::Aes256>::new_from_slice(key.as_bytes())
-        .map_err(|_| anyhow!("invalid cipher key"))?
-        .decrypt_padded_vec_mut::<Pkcs7>(&encrypted)
-        .map_err(|_| anyhow!("invalid FiiO response encryption"))?;
-    let data: Value = serde_json::from_slice(&plain)?;
+    let data = community_response(&outer, &key)?;
     let records = if browse {
         ensure!(
             data["pageNumber"].as_u64() == Some(page as u64),
@@ -458,6 +447,24 @@ async fn community_search(
         entries.skip(offset).take(PAGE_SIZE).collect()
     })
 }
+fn community_envelope(fields: &Value, key: &str, public: &RsaPublicKey) -> Result<Value> {
+    let cipher = ecb::Encryptor::<aes::Aes256>::new_from_slice(key.as_bytes())
+        .map_err(|_| anyhow!("invalid cipher key"))?
+        .encrypt_padded_vec_mut::<Pkcs7>(&serde_json::to_vec(fields)?);
+    let wrapped = public.encrypt(&mut OsRng, Pkcs1v15Encrypt, key.as_bytes())?;
+    Ok(json!({"cipherSign": STANDARD.encode(wrapped), "cipherText": STANDARD.encode(cipher)}))
+}
+
+fn community_response(outer: &Value, key: &str) -> Result<Value> {
+    ensure!(outer["code"].as_i64() == Some(200), "FiiO request rejected");
+    let encrypted = STANDARD.decode(outer["data"].as_str().context("missing FiiO response")?)?;
+    let plain = ecb::Decryptor::<aes::Aes256>::new_from_slice(key.as_bytes())
+        .map_err(|_| anyhow!("invalid cipher key"))?
+        .decrypt_padded_vec_mut::<Pkcs7>(&encrypted)
+        .map_err(|_| anyhow!("invalid FiiO response encryption"))?;
+    Ok(serde_json::from_slice(&plain)?)
+}
+
 fn community_entry(v: &Value) -> Option<Entry> {
     let name = v["styleName"].as_str()?.trim();
     if name.is_empty() || name.len() > 1024 {
@@ -544,6 +551,42 @@ mod tests {
         assert!(parse(b"Preamp: NaN dB\nFilter 1: ON PK Fc 1 Hz Gain 0 dB Q 1").is_err());
         assert!(parse(b"Preamp: 0 dB\nFilter 1: OFF PK Fc 1 Hz Gain 0 dB Q 1").is_err());
         assert!(parse(b"<!DOCTYPE x><FiiO_DSP/>").is_err());
+    }
+    #[test]
+    fn community_base64_envelope_and_response_offline() {
+        let key = "0123456789abcdef0123456789abcdef";
+        let fields = json!({"pageNumber": 1, "records": []});
+        // AES-256-ECB with PKCS#7, independently generated with OpenSSL.
+        let ciphertext = "PkVTl3juGQe0880I18KnCCnWmCDISALU1zYG3iTw9pk=";
+        use rsa::{RsaPrivateKey, pkcs8::DecodePrivateKey};
+        let private =
+            RsaPrivateKey::from_pkcs8_pem(include_str!("testdata/community-fixture-private.txt"))
+                .unwrap();
+        let public = RsaPublicKey::from_public_key_pem(include_str!(
+            "testdata/community-fixture-public.txt"
+        ))
+        .unwrap();
+        let envelope = community_envelope(&fields, key, &public).unwrap();
+        assert_eq!(envelope["cipherText"], ciphertext);
+        let sign = envelope["cipherSign"].as_str().unwrap();
+        let sign_bytes = STANDARD.decode(sign).unwrap();
+        assert_eq!(sign_bytes.len(), 256);
+        assert_eq!(STANDARD.encode(&sign_bytes), sign);
+        assert_eq!(
+            private.decrypt(Pkcs1v15Encrypt, &sign_bytes).unwrap(),
+            key.as_bytes()
+        );
+        assert_eq!(
+            community_response(&json!({"code": 200, "data": ciphertext}), key).unwrap(),
+            fields
+        );
+        assert_eq!(STANDARD.encode([0xfb, 0xff]), "+/8=");
+        for invalid in ["-_8=", "+/8", "+/8!", "+/9="] {
+            assert!(community_response(&json!({"code": 200, "data": invalid}), key).is_err());
+        }
+        assert!(community_response(&json!({"code": 500, "data": ciphertext}), key).is_err());
+        assert!(community_response(&json!({"code": 200}), key).is_err());
+        assert!(community_response(&json!({"code": 200, "data": "AAAA"}), key).is_err());
     }
     #[test]
     fn index_paths_cannot_escape() {
