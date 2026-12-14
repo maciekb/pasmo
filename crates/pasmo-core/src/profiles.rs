@@ -401,16 +401,8 @@ async fn community_search(
     } else {
         json!({"tag":["10-band"], "searchValue":query})
     };
-    let mut random = [0u8; 16];
-    SysRng
-        .try_fill_bytes(&mut random)
-        .map_err(|error| anyhow!("randomness unavailable: {error}"))?;
-    let key = random
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
     let public = PublicKey::from_public_key_pem(PUBLIC_KEY)?;
-    let envelope = community_envelope(&fields, &key, &public)?;
+    let (key, envelope) = community_request(&fields, &public)?;
     let endpoint = if browse {
         "get-share-peq"
     } else {
@@ -453,6 +445,19 @@ fn community_entries(data: &Value, browse: bool, page: u32, offset: usize) -> Re
         entries.skip(offset).take(PAGE_SIZE).collect()
     })
 }
+fn community_request(fields: &Value, public: &PublicKey) -> Result<(String, Value)> {
+    let mut random = [0u8; 16];
+    SysRng
+        .try_fill_bytes(&mut random)
+        .map_err(|error| anyhow!("randomness unavailable: {error}"))?;
+    let key = random
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let envelope = community_envelope(fields, &key, public)?;
+    Ok((key, envelope))
+}
+
 fn community_envelope(fields: &Value, key: &str, public: &PublicKey) -> Result<Value> {
     let cipher = ecb::Encryptor::<aes::Aes256>::new_from_slice(key.as_bytes())
         .map_err(|_| anyhow!("invalid cipher key"))?
@@ -592,10 +597,44 @@ mod tests {
         assert!(community_response(&json!({"code": 500, "data": ciphertext}), key).is_err());
         assert!(community_response(&json!({"code": 200}), key).is_err());
         assert!(community_response(&json!({"code": 200, "data": "AAAA"}), key).is_err());
+        // OpenSSL AES-256-ECB without padding encrypts an all-zero block, which is invalid PKCS#7.
+        assert!(
+            community_response(
+                &json!({"code": 200, "data": "fb2IJy+yWTdpKjuBAEdBdQ=="}),
+                key
+            )
+            .is_err()
+        );
+        assert!(community_response(&json!({"code": 200, "data": ciphertext}), "short").is_err());
+
+        let (generated_key, generated) = community_request(&fields, &public).unwrap();
+        assert_eq!(generated_key.len(), 32);
+        assert!(
+            generated_key
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        let wrapped = STANDARD
+            .decode(generated["cipherSign"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            private.pkcs1v15_decrypt(&wrapped).unwrap(),
+            generated_key.as_bytes()
+        );
+        assert_eq!(
+            community_response(
+                &json!({"code": 200, "data": generated["cipherText"]}),
+                &generated_key
+            )
+            .unwrap(),
+            fields
+        );
+        let embedded = PublicKey::from_public_key_pem(PUBLIC_KEY).unwrap();
+        assert!(community_request(&fields, &embedded).is_ok());
     }
     #[tokio::test]
     async fn community_catalog_modes_preview_and_reject_bad_responses() {
-        // Band values are from AutoEq's published HIFIMAN Edition XS ParametricEQ profile.
+        // Source and MIT license for the adapted AutoEq profile are in testdata/autoeq-license.txt.
         let record = json!({
             "styleName": "HIFIMAN Edition XS", "masterGain": -4.8,
             "eqParamsJson": [
@@ -611,7 +650,71 @@ mod tests {
                 {"position":9,"frequency":927,"gain":-0.9,"qValue":6.00,"filterType":0}
             ]
         });
-        let expected = parse(b"Preamp: -4.8 dB\nFilter 1: ON LSC Fc 105 Hz Gain 5.8 dB Q 0.70\nFilter 2: ON PK Fc 87 Hz Gain -2.8 dB Q 0.33\nFilter 3: ON PK Fc 1896 Hz Gain 4.0 dB Q 1.92\nFilter 4: ON PK Fc 2896 Hz Gain -3.7 dB Q 3.11\nFilter 5: ON PK Fc 1420 Hz Gain 1.3 dB Q 3.89\nFilter 6: ON HSC Fc 10000 Hz Gain -5.8 dB Q 0.70\nFilter 7: ON PK Fc 5585 Hz Gain 1.7 dB Q 6.00\nFilter 8: ON PK Fc 70 Hz Gain -0.4 dB Q 2.12\nFilter 9: ON PK Fc 111 Hz Gain 0.4 dB Q 1.64\nFilter 10: ON PK Fc 927 Hz Gain -0.9 dB Q 6.00").unwrap();
+        let expected = Profile {
+            preamp: -48,
+            bands: vec![
+                Band {
+                    hz: 105,
+                    gain: 58,
+                    q: 70,
+                    shape: Shape::LowShelf,
+                },
+                Band {
+                    hz: 87,
+                    gain: -28,
+                    q: 33,
+                    shape: Shape::Peak,
+                },
+                Band {
+                    hz: 1896,
+                    gain: 40,
+                    q: 192,
+                    shape: Shape::Peak,
+                },
+                Band {
+                    hz: 2896,
+                    gain: -37,
+                    q: 311,
+                    shape: Shape::Peak,
+                },
+                Band {
+                    hz: 1420,
+                    gain: 13,
+                    q: 389,
+                    shape: Shape::Peak,
+                },
+                Band {
+                    hz: 10000,
+                    gain: -58,
+                    q: 70,
+                    shape: Shape::HighShelf,
+                },
+                Band {
+                    hz: 5585,
+                    gain: 17,
+                    q: 600,
+                    shape: Shape::Peak,
+                },
+                Band {
+                    hz: 70,
+                    gain: -4,
+                    q: 212,
+                    shape: Shape::Peak,
+                },
+                Band {
+                    hz: 111,
+                    gain: 4,
+                    q: 164,
+                    shape: Shape::Peak,
+                },
+                Band {
+                    hz: 927,
+                    gain: -9,
+                    q: 600,
+                    shape: Shape::Peak,
+                },
+            ],
+        };
         let key = "0123456789abcdef0123456789abcdef";
         let public =
             PublicKey::from_public_key_pem(include_str!("testdata/community-fixture-public.txt"))
