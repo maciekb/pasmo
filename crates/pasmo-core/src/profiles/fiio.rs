@@ -283,7 +283,7 @@ fn read_tree(input: &str, body: &str) -> Result<Element> {
                 let name = event_start.name();
                 let name_str = std::str::from_utf8(name.as_ref())?;
                 ensure!(xml_name(name_str), "invalid element name");
-                let tag = match reader.resolve_element(name).0 {
+                let tag = match reader.resolver().resolve_element(name).0 {
                     ResolveResult::Unbound => name_str.to_owned(),
                     ResolveResult::Bound(_) => String::new(),
                     ResolveResult::Unknown(_) => bail!("unbound XML prefix"),
@@ -424,7 +424,7 @@ fn attributes(
         let key = std::str::from_utf8(attr.key.as_ref())?;
         ensure!(xml_name(key), "invalid attribute name");
         if key != "xmlns" && !key.starts_with("xmlns:") {
-            let (namespace, local) = reader.resolve_attribute(attr.key);
+            let (namespace, local) = reader.resolver().resolve_attribute(attr.key);
             let namespace = match namespace {
                 ResolveResult::Unbound => None,
                 ResolveResult::Bound(ns) => Some(ns),
