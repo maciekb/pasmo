@@ -597,10 +597,10 @@ mod tests {
         assert!(community_response(&json!({"code": 500, "data": ciphertext}), key).is_err());
         assert!(community_response(&json!({"code": 200}), key).is_err());
         assert!(community_response(&json!({"code": 200, "data": "AAAA"}), key).is_err());
-        // OpenSSL AES-256-ECB without padding encrypts an all-zero block, which is invalid PKCS#7.
+        // OpenSSL encrypted valid JSON ending in whitespace that is not valid PKCS#7 padding.
         assert!(
             community_response(
-                &json!({"code": 200, "data": "fb2IJy+yWTdpKjuBAEdBdQ=="}),
+                &json!({"code": 200, "data": "yJw1JIxkmjfe4e72i0MHaA=="}),
                 key
             )
             .is_err()
