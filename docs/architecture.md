@@ -15,7 +15,7 @@ pasmo is one desktop process. The GPUI window owns presentation state. A Tokio r
 | Build diagnostics, licenses and manual GitHub release checks | [about.rs](../crates/pasmo/src/about.rs) |
 | Device types, endpoints, transport interface and errors | [pasmo-core](../crates/pasmo-core/src/lib.rs) |
 | Target selection, validation, readback and partial results | [session.rs](../crates/pasmo-core/src/session.rs) |
-| Filter response and file or catalog formats | [peq.rs](../crates/pasmo-core/src/peq.rs), [profiles.rs](../crates/pasmo-core/src/profiles.rs) |
+| Filter response and file or catalog formats | [peq.rs](../crates/pasmo-core/src/peq.rs), [profiles.rs](../crates/pasmo-core/src/profiles.rs), [fiio.rs](../crates/pasmo-core/src/profiles/fiio.rs) |
 
 ## From a draft to a confirmed value
 
@@ -51,3 +51,7 @@ The core represents frequency in whole Hz, gain and preamp in tenths of a dB, an
 The library tracks a target revision and a generation for asynchronous requests. A changed target invalidates a preview and its confirmation. An old search result cannot replace a newer one. Import, preview and local persistence do not issue hardware commands. See [Profiles and privacy](user-guide.md#profiles-and-privacy) for the network boundary.
 
 On entry to Profiles, the library checks for offline drafts, including invalid text. A preview compares against applied settings, not those drafts. Loading requires confirmation if it would discard a draft or replace an applied curve that is neither the initial flat curve nor in the local library. Reopening Profiles resets the confirmation.
+
+The file importer checks the XML root, module paths, parameters and indexed bands before returning a curve. The supported Control 0.0.1 layout maps exactly to the integer curve representation. The DSP 1.0 layout has flags, raw per-band codes and an Extended module; its recognition returns a refusal rather than a `Profile`. The importer does not fall back to another layout after an error.
+
+A Control document owns the original bytes and replaceable field offsets separately from `Profile`. An imported preview carries that document to the offline working copy by source identity, even if another source has an identical curve. A failed import leaves the preview and draft intact. Source export patches only applied changes and an explicitly requested XML name; an ambiguous field prevents the save. The document is never serialized into the local library or sent with a hardware command.

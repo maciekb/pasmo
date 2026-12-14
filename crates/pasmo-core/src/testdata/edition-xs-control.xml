@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<FiiO_DSP model="FIIO BTR17" version="0.0.1" xml:lang="en">
+  <module name="EQ">
+    <eqGroup>
+      <param name="masterGain">-4.800</param>
+      <eqList>
+        <!-- File order does not determine the editor band index. -->
+        <eq index="1"><param name="type">0</param><param name="freq">87</param><param name="gain">-2.8</param><param name="q">0.33</param></eq>
+        <eq index="0"><param name="type">1</param><param name="freq">105</param><param name="gain"> +5.800 </param><param name="q">0.70</param></eq>
+        <eq index="2"><param name="type">0</param><param name="freq">1896</param><param name="gain">4.0</param><param name="q">1.92</param></eq>
+        <eq index="3"><param name="type">0</param><param name="freq">2896</param><param name="gain">-3.7</param><param name="q">3.11</param></eq>
+        <eq index="4"><param name="type">0</param><param name="freq">1420</param><param name="gain">1.3</param><param name="q">3.89</param></eq>
+        <eq index="5"><param name="type">2</param><param name="freq">10000</param><param name="gain">-5.8</param><param name="q">0.70</param></eq>
+        <eq index="6"><param name="type">0</param><param name="freq">5585</param><param name="gain">1.7</param><param name="q">6.00</param></eq>
+        <eq index="7"><param name="type">0</param><param name="freq">70</param><param name="gain">-0.4</param><param name="q">2.12</param></eq>
+        <eq index="8"><param name="type">0</param><param name="freq">111</param><param name="gain">0.4</param><param name="q">1.64</param></eq>
+        <eq index="9"><param name="type">0</param><param name="freq">927</param><param name="gain">-0.9</param><param name="q">6.00</param></eq>
+      </eqList>
+    </eqGroup>
+  </module>
+  <styleName> Łódź &amp; &lt;A&gt; &quot;Q&quot; &apos;&#xE9;&apos; </styleName>
+  <description> HIFIMAN Edition XS &amp; a measured curve for &lt;A&gt; &#34;Q&#34; &apos;é&apos;. </description>
+</FiiO_DSP>
