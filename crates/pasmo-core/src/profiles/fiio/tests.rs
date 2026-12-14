@@ -1,5 +1,5 @@
 use super::super::{ImportError, import, parse, text};
-use super::ControlExportError;
+use super::{ControlExportError, read_tree};
 use crate::{Band, Profile, Shape::*};
 
 const CONTROL: &str = include_str!("../../testdata/edition-xs-control.xml");
@@ -121,6 +121,96 @@ fn control_rename_is_explicit_and_counts_utf8_bytes() {
             )
             .as_bytes()
     );
+}
+
+// PASM-29: keep the Edition XS Control fields distinct from names in XML namespaces.
+#[test]
+fn namespace_foreign_roots_are_not_fiio_fields() {
+    let default = CONTROL.replace("<FiiO_DSP ", "<FiiO_DSP xmlns='urn:fixture:foreign' ");
+    let prefixed = CONTROL
+        .replace("<FiiO_DSP ", "<x:FiiO_DSP xmlns:x='urn:fixture:foreign' ")
+        .replace("</FiiO_DSP>", "</x:FiiO_DSP>");
+    for input in [default, prefixed] {
+        assert!(matches!(
+            import(input.as_bytes()),
+            Err(ImportError::UnknownXml)
+        ));
+    }
+}
+
+#[test]
+fn namespace_default_does_not_apply_to_bare_attributes() {
+    let input = CONTROL.replace(
+        "<FiiO_DSP ",
+        "<FiiO_DSP xmlns='urn:fixture:language' xmlns:x='urn:fixture:language' lang='pl' x:lang='de' ",
+    );
+    let root = read_tree(&input, &input).unwrap();
+    assert_eq!(root.attr("lang"), "pl");
+    assert_eq!(root.attr("x:lang"), "de");
+    assert_eq!(root.attr("xml:lang"), "en");
+    assert_eq!(root.attr("xmlns"), "urn:fixture:language");
+    assert_eq!(root.attr("xmlns:x"), "urn:fixture:language");
+}
+
+#[test]
+fn namespace_prefixed_index_does_not_stand_in_for_bare_index() {
+    let input = CONTROL.replace(
+        "<eq index=\"0\">",
+        "<eq xmlns:x='urn:fixture:foreign' x:index='9' index=\"0\">",
+    );
+    assert_eq!(parse(input.as_bytes()).unwrap(), edition_xs());
+    let without_index = input.replace("x:index='9' index=\"0\"", "x:index='0'");
+    assert!(matches!(
+        import(without_index.as_bytes()),
+        Err(ImportError::Xml(_))
+    ));
+}
+
+#[test]
+fn namespace_duplicates_compare_expanded_names_and_raw_declarations() {
+    let distinct = CONTROL.replace(
+        "<FiiO_DSP ",
+        "<FiiO_DSP xmlns:x='urn:fixture:a' xmlns:y='urn:fixture:b' x:lang='pl' y:lang='de' ",
+    );
+    assert_eq!(parse(distinct.as_bytes()).unwrap(), edition_xs());
+
+    for input in [
+        distinct.replace("urn:fixture:b", "urn:fixture:a"),
+        distinct.replace("y:lang='de'", "x:lang='de'"),
+        distinct.replace("xmlns:y='urn:fixture:b'", "xmlns:x='urn:fixture:b'"),
+    ] {
+        assert!(matches!(import(input.as_bytes()), Err(ImportError::Xml(_))));
+    }
+}
+
+#[test]
+fn namespace_empty_element_scope_applies_to_that_event_only() {
+    let (begin, rest) = CONTROL.split_once("<styleName>").unwrap();
+    let (_, end) = rest.split_once("</styleName>").unwrap();
+    let input = format!(
+        "{begin}<styleName xmlns='urn:fixture:foreign' xmlns:x='urn:fixture:foreign' x:lang='pl' />{end}"
+    );
+    let root = read_tree(&input, &input).unwrap();
+    let [_, name, description] = root.children.as_slice() else {
+        panic!("expected EQ module, name and description");
+    };
+    assert!(name.empty);
+    assert_eq!(name.tag, "");
+    assert_eq!(name.attr("x:lang"), "pl");
+    assert_eq!(description.tag, "description");
+
+    for unbound in [
+        CONTROL
+            .replace("<styleName>", "<x:styleName>")
+            .replace("</styleName>", "</x:styleName>"),
+        CONTROL.replace("<styleName>", "<styleName x:lang='pl'>"),
+        input.replace("<description>", "<description x:lang='pl'>"),
+    ] {
+        assert!(matches!(
+            import(unbound.as_bytes()),
+            Err(ImportError::Xml(_))
+        ));
+    }
 }
 
 #[test]
