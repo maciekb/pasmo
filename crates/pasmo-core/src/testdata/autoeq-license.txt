@@ -1,4 +1,8 @@
-Adapted test profile: HIFIMAN Edition XS ParametricEQ
+Test profiles: HIFIMAN Edition XS ParametricEQ.
+
+edition-xs-apo.txt is the original AutoEq text. edition-xs-control.xml is a
+pasmo-authored conversion with reordered records and test metadata, not an
+original FiiO export.
 
 Source: https://github.com/jaakkopasanen/AutoEq/blob/7ae0f56d53074872b028649617a22bbb4232feb7/results/oratory1990/over-ear/HIFIMAN%20Edition%20XS/HIFIMAN%20Edition%20XS%20ParametricEQ.txt
 

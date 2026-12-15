@@ -23,6 +23,7 @@ pub struct Limits {
     pub max_q: u16,
     pub q_step: u16,
     pub peak_only: bool,
+    pub exact_decimal: bool,
 }
 
 pub enum Edit {
@@ -95,14 +96,17 @@ fn band_summary(l: Language, band: &Band) -> String {
 }
 
 fn valid_text(text: &str, index: usize, limits: Limits) -> Option<i32> {
-    let v = scaled(
-        text,
-        match index {
-            0 => 1.,
-            2 => 100.,
-            _ => 10.,
-        },
-    )?;
+    let places = match index {
+        0 => 0,
+        2 => 2,
+        _ => 1,
+    };
+    let v = if limits.exact_decimal {
+        let normalized = text.replace(',', ".");
+        i32::try_from(pasmo_core::profiles::exact_decimal(&normalized, places)?).ok()?
+    } else {
+        scaled(text, [1., 10., 100.][places])?
+    };
     match index {
         0 if (20..=20_000).contains(&v) => Some(v),
         1 if gain_valid(v, limits.min_gain, limits.step) => Some(v),
@@ -167,6 +171,7 @@ impl Editor {
                 max_q: 1000,
                 q_step: 1,
                 peak_only: false,
+                exact_decimal: false,
             },
             language,
             busy: false,

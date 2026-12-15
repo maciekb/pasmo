@@ -4,14 +4,16 @@ use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyInit, block_padding::Pk
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
-use quick_xml::{Reader, events::Event};
 use rand::{TryRng, rngs::SysRng};
 use rsa::{PublicKey, pkcs8::DecodePublicKey};
 use serde_json::{Value, json};
 
 use crate::{Band, Profile, Shape};
 
-const MAX_FILE: usize = 1024 * 1024;
+mod fiio;
+pub use fiio::{ControlDocument, ControlExportError, exact_decimal, valid_xml_text};
+
+pub const MAX_FILE: usize = 1024 * 1024;
 const MAX_INDEX: usize = 8 * 1024 * 1024;
 const PAGE_SIZE: usize = 20;
 const INDEX: &str =
@@ -84,18 +86,52 @@ fn hz(s: &str) -> Result<u32> {
     Ok(n)
 }
 
-/// Parses UTF-8 Equalizer APO parametric text or FiiO DSP XML without network access.
-pub fn parse(bytes: &[u8]) -> Result<Profile> {
-    ensure!(bytes.len() <= MAX_FILE, "profile is too large");
-    let s = std::str::from_utf8(bytes)?
-        .trim_start_matches('\u{feff}')
-        .trim();
-    if s.starts_with('<') {
-        parse_xml(s)
+#[derive(Debug, thiserror::Error)]
+pub enum ImportError {
+    #[error("profile exceeds the 1 MiB limit")]
+    TooLarge,
+    #[error("profile must be UTF-8")]
+    Encoding,
+    #[error("invalid Equalizer APO profile: {0}")]
+    Text(#[source] anyhow::Error),
+    #[error("invalid XML profile: {0}")]
+    Xml(#[source] anyhow::Error),
+    #[error("FiiO Control has a number outside the exact representable range")]
+    XmlNumber,
+    #[error("unsupported XML profile layout or version")]
+    UnknownXml,
+    #[error("FiiO DSP 1.0 uses unverified EQ codes and has no masterGain; no curve was imported")]
+    Dsp,
+}
+
+#[derive(Debug)]
+pub struct ImportedProfile {
+    pub profile: Profile,
+    pub control: Option<ControlDocument>,
+}
+
+/// Parses a local profile and retains the source of a FiiO Control document.
+pub fn import(bytes: &[u8]) -> std::result::Result<ImportedProfile, ImportError> {
+    if bytes.len() > MAX_FILE {
+        return Err(ImportError::TooLarge);
+    }
+    let input = std::str::from_utf8(bytes).map_err(|_| ImportError::Encoding)?;
+    let body = input.strip_prefix('\u{feff}').unwrap_or(input);
+    if body.trim_start().starts_with('<') {
+        fiio::import(input, body)
     } else {
-        parse_text(s)
+        Ok(ImportedProfile {
+            profile: parse_text(body.trim()).map_err(ImportError::Text)?,
+            control: None,
+        })
     }
 }
+
+/// Parses a profile without retaining its source document.
+pub fn parse(bytes: &[u8]) -> Result<Profile> {
+    Ok(import(bytes)?.profile)
+}
+
 fn parse_text(s: &str) -> Result<Profile> {
     let mut preamp = None;
     let mut bands = Vec::new();
@@ -146,131 +182,6 @@ fn parse_text(s: &str) -> Result<Profile> {
     })
 }
 
-fn parse_xml(s: &str) -> Result<Profile> {
-    let mut reader = Reader::from_str(s);
-    reader.config_mut().trim_text(true);
-    let mut stack: Vec<String> = Vec::new();
-    let mut preamp = None;
-    let mut bands: Vec<(usize, [Option<String>; 4])> = Vec::new();
-    let mut param: Option<String> = None;
-    let mut root_seen = false;
-    loop {
-        match reader.read_event()? {
-            event @ (Event::Start(_) | Event::Empty(_)) => {
-                let (e, empty) = match event {
-                    Event::Start(e) => (e, false),
-                    Event::Empty(e) => (e, true),
-                    _ => unreachable!(),
-                };
-                let tag = std::str::from_utf8(e.name().as_ref())?.to_owned();
-                if stack.is_empty() {
-                    ensure!(!root_seen && tag == "FiiO_DSP", "invalid XML root");
-                    root_seen = true;
-                }
-                if tag == "eq" && stack.last().map(String::as_str) == Some("eqList") {
-                    ensure!(bands.len() < 128, "too many bands");
-                    let mut index = None;
-                    for a in e.attributes() {
-                        let a = a?;
-                        if a.key.as_ref() == b"index" {
-                            index = Some(std::str::from_utf8(&a.value)?.parse::<usize>()?);
-                        }
-                    }
-                    bands.push((index.context("missing band index")?, Default::default()));
-                }
-                if tag == "param" {
-                    ensure!(param.is_none(), "nested parameter");
-                    for a in e.attributes() {
-                        let a = a?;
-                        if a.key.as_ref() == b"name" {
-                            param = Some(std::str::from_utf8(&a.value)?.to_owned());
-                        }
-                    }
-                    ensure!(param.is_some(), "missing parameter name");
-                }
-                if !empty {
-                    stack.push(tag);
-                } else if tag == "param" {
-                    bail!("empty parameter");
-                }
-            }
-            Event::Text(e) => {
-                if let Some(name) = &param {
-                    let value = std::str::from_utf8(e.as_ref())?.trim().to_owned();
-                    if name == "masterGain"
-                        && stack.iter().any(|x| x == "eqGroup")
-                        && !stack.iter().any(|x| x == "eq")
-                    {
-                        ensure!(
-                            preamp.replace(gain(&value)?).is_none(),
-                            "duplicate master gain"
-                        );
-                    } else if stack.iter().any(|x| x == "eq") {
-                        let idx = match name.as_str() {
-                            "type" => 0,
-                            "freq" => 1,
-                            "gain" => 2,
-                            "q" => 3,
-                            _ => bail!("unknown band parameter"),
-                        };
-                        let slot = &mut bands.last_mut().context("orphan band")?.1[idx];
-                        ensure!(slot.replace(value).is_none(), "duplicate band parameter");
-                    } else {
-                        bail!("unexpected parameter");
-                    }
-                } else if stack.is_empty() {
-                    ensure!(
-                        e.as_ref().iter().all(u8::is_ascii_whitespace),
-                        "text outside root"
-                    );
-                }
-            }
-            Event::End(e) => {
-                let tag = std::str::from_utf8(e.name().as_ref())?.to_owned();
-                ensure!(
-                    stack.pop().as_deref() == Some(tag.as_str()),
-                    "mismatched XML tag"
-                );
-                if tag == "param" {
-                    param = None;
-                }
-            }
-            Event::GeneralRef(_)
-                if param.is_none()
-                    && matches!(
-                        stack.last().map(String::as_str),
-                        Some("styleName" | "description")
-                    ) => {}
-            Event::DocType(_) | Event::PI(_) | Event::GeneralRef(_) => {
-                bail!("unsupported XML construct")
-            }
-            Event::Eof => break,
-            Event::Decl(_) | Event::Comment(_) => {}
-            _ => bail!("unsupported XML content"),
-        }
-    }
-    ensure!(
-        root_seen && stack.is_empty() && !bands.is_empty(),
-        "incomplete XML profile"
-    );
-    bands.sort_by_key(|x| x.0);
-    let mut result = Vec::with_capacity(bands.len());
-    for (i, (index, fields)) in bands.into_iter().enumerate() {
-        ensure!(index == i, "duplicate or missing band index");
-        let [a, b, c, d] = fields;
-        result.push(Band {
-            shape: shape(&a.context("missing type")?)?,
-            hz: hz(&b.context("missing frequency")?)?,
-            gain: gain(&c.context("missing gain")?)?,
-            q: q(&d.context("missing Q")?)?,
-        });
-    }
-    Ok(Profile {
-        preamp: preamp.context("missing master gain")?,
-        bands: result,
-    })
-}
-
 pub fn text(profile: &Profile) -> String {
     let mut out = format!("Preamp: {:.1} dB\n", profile.preamp as f64 / 10.0);
     for (i, b) in profile.bands.iter().enumerate() {
@@ -286,7 +197,7 @@ pub fn text(profile: &Profile) -> String {
     out
 }
 pub fn xml(profile: &Profile, name: &str) -> String {
-    let name = quick_xml::escape::escape(name);
+    let name = quick_xml::escape::escape(name).replace('\r', "&#13;");
     let mut out = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<FiiO_DSP model=\"FIIO BTR17\" version=\"0.0.1\"><module name=\"EQ\"><eqGroup><param name=\"masterGain\">{:.1}</param><eqList>",
         profile.preamp as f64 / 10.0

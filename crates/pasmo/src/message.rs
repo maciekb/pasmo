@@ -1,5 +1,8 @@
 use gpui_kit::SharedString;
-use pasmo_core::{Error, Field, Route};
+use pasmo_core::{
+    Error, Field, Route,
+    profiles::{ControlExportError, ImportError},
+};
 
 use crate::{Language, device::route};
 
@@ -15,6 +18,8 @@ pub(super) enum Message {
     ProfileSaved,
     ProfileExported,
     ImportFailed(&'static str, &'static str),
+    ImportFormat(ImportError),
+    SourceXmlExport(ControlExportError),
     Scanning(Route),
     EmptyScan(Route),
     ScanError(Route, Error),
@@ -69,6 +74,22 @@ impl Message {
                 .into(),
             Self::ProfileExported => l.tr("Profile exported.", "Profil wyeksportowano.").into(),
             Self::ImportFailed(en, pl) => l.tr(en, pl).into(),
+            Self::ImportFormat(error) => match error {
+                ImportError::TooLarge => l.tr("Import failed. The file exceeds 1 MiB.", "Import nie powiódł się. Plik przekracza 1 MiB."),
+                ImportError::Encoding => l.tr("Import failed. Save the file as UTF-8.", "Import nie powiódł się. Zapisz plik w UTF-8."),
+                ImportError::Text(_) => l.tr("Import failed. Check the Equalizer APO preamp and filters.", "Import nie powiódł się. Sprawdź przedwzmacniacz i filtry Equalizer APO."),
+                ImportError::Xml(_) => l.tr("Import failed. Check the XML structure, filter types and band indices.", "Import nie powiódł się. Sprawdź strukturę XML, typy filtrów i indeksy pasm."),
+                ImportError::XmlNumber => l.tr("FiiO Control XML was not imported: a value is out of range or cannot be represented exactly.", "Nie zaimportowano XML FiiO Control: wartość jest poza zakresem lub nie da się jej zapisać dokładnie."),
+                ImportError::UnknownXml => l.tr("This XML layout or version is not supported. Use FiiO Control 0.0.1 XML to import a curve.", "Ten układ lub wersja XML nie są obsługiwane. Aby zaimportować krzywą, użyj XML FiiO Control 0.0.1."),
+                ImportError::Dsp => l.tr("FiiO DSP 1.0: the EQ codes have unverified units and the file has no preamp value. No curve was imported.", "FiiO DSP 1.0: jednostki kodów EQ nie są potwierdzone, a plik nie podaje wartości przedwzmacniacza. Nie zaimportowano krzywej."),
+            }.into(),
+            Self::SourceXmlExport(error) => match error {
+                ControlExportError::Layout => l.tr("XML export failed: the applied bands no longer match the source layout.", "Eksport XML nie powiódł się: zastosowane pasma nie odpowiadają układowi źródła."),
+                ControlExportError::AmbiguousField => l.tr("XML export failed: changing this value would remove source markup or a reference.", "Eksport XML nie powiódł się: zmiana tej wartości usunęłaby znacznik lub odwołanie ze źródła."),
+                ControlExportError::NameTooLong => l.tr("The new XML name exceeds 256 UTF-8 bytes.", "Nowa nazwa XML przekracza 256 bajtów UTF-8."),
+                ControlExportError::InvalidName => l.tr("The new name contains a character not allowed in XML.", "Nowa nazwa zawiera znak niedozwolony w XML."),
+                ControlExportError::TooLarge => l.tr("The edited XML exceeds 1 MiB.", "Zmieniony plik XML przekracza 1 MiB."),
+            }.into(),
             Self::Scanning(r) => {
                 format!("{} · {}…", route(*r), l.tr("Scanning", "Skanowanie")).into()
             }

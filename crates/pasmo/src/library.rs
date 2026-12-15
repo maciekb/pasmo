@@ -2,7 +2,10 @@ use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use directories::ProjectDirs;
@@ -15,13 +18,13 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use pasmo_core::{
     Profile,
-    profiles::{self, Entry, Source},
+    profiles::{self, ControlDocument, Entry, Source},
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{Language, Message, choice, focus_row, numeric, status_text};
 
-const MAX_FILE: u64 = 1024 * 1024;
+const MAX_FILE: u64 = profiles::MAX_FILE as u64;
 const MAX_LIBRARY: u64 = 8 * 1024 * 1024;
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -50,11 +53,16 @@ fn library_path() -> anyhow::Result<PathBuf> {
         .join("library.json"))
 }
 
-fn read_bounded(path: &Path, limit: u64) -> anyhow::Result<Vec<u8>> {
+fn read_through_limit(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     fs::File::open(path)?
         .take(limit + 1)
         .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn read_bounded(path: &Path, limit: u64) -> anyhow::Result<Vec<u8>> {
+    let bytes = read_through_limit(path, limit)?;
     anyhow::ensure!(bytes.len() as u64 <= limit, "File is too large");
     Ok(bytes)
 }
@@ -107,6 +115,7 @@ fn save_library(items: &[SavedProfile]) -> anyhow::Result<()> {
 pub(crate) struct Replace {
     pub stamp: u64,
     pub profile: Profile,
+    pub control: Option<Arc<ControlDocument>>,
 }
 
 #[derive(Clone, Copy)]
@@ -121,6 +130,7 @@ struct Preview {
     result: Option<usize>,
     local: Option<usize>,
     file: Option<String>,
+    control: Option<Arc<ControlDocument>>,
     reveal: bool,
 }
 
@@ -180,6 +190,8 @@ pub(crate) struct Library {
     runtime: tokio::runtime::Handle,
     language: Language,
     target: Option<(u64, Profile)>,
+    target_control: Option<Arc<ControlDocument>>,
+    xml_name: Option<Entity<InputState>>,
     hardware: bool,
     writable: bool,
     name: Entity<InputState>,
@@ -228,6 +240,8 @@ impl Library {
             runtime,
             language: Language(false),
             target: None,
+            target_control: None,
+            xml_name: None,
             hardware: false,
             writable: false,
             name,
@@ -261,13 +275,30 @@ impl Library {
         &mut self,
         language: Language,
         target: Option<(u64, Profile)>,
+        control: Option<Arc<ControlDocument>>,
         hardware: bool,
         writable: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.target != target || self.hardware != hardware || self.writable != writable {
+        let same_control = match (&self.target_control, &control) {
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            (None, None) => true,
+            _ => false,
+        };
+        let target_changed = self.target != target || !same_control || self.hardware != hardware;
+        // A scan changes writability without reloading the editor or its raw text.
+        if target_changed {
             self.has_offline_draft = false;
+        }
+        if target_changed || self.writable != writable {
+            let keep_name = self.preview.is_none() && control.is_some() && same_control;
+            let name = if keep_name {
+                self.xml_name.take()
+            } else {
+                None
+            };
             self.clear_preview();
+            self.xml_name = name;
             self.generation = self.generation.wrapping_add(1);
             self.busy = false;
         } else if self.language == language {
@@ -275,6 +306,7 @@ impl Library {
         }
         self.language = language;
         self.target = target;
+        self.target_control = control;
         self.hardware = hardware;
         self.writable = writable;
         cx.notify();
@@ -296,13 +328,20 @@ impl Library {
     fn clear_source_feedback(&mut self) {
         if matches!(
             self.message,
-            Some(Message::ProfileSaved | Message::ProfileExported | Message::ImportFailed(..))
+            Some(
+                Message::ProfileSaved
+                    | Message::ProfileExported
+                    | Message::ImportFailed(..)
+                    | Message::ImportFormat(..)
+                    | Message::SourceXmlExport(..)
+            )
         ) {
             self.message = None;
         }
     }
 
-    fn clear_preview(&mut self) {
+    pub(super) fn clear_preview(&mut self) {
+        self.xml_name = None;
         self.preview = None;
         self.confirm = false;
         self.pending_local = None;
@@ -312,11 +351,13 @@ impl Library {
     fn show_preview(&mut self, profile: Profile, result: Option<usize>, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
         self.busy = false;
+        self.xml_name = None;
         self.preview = Some(Preview {
             profile,
             result,
             local: None,
             file: None,
+            control: None,
             reveal: true,
         });
         self.catalog_message = None;
@@ -348,10 +389,19 @@ impl Library {
         }
     }
 
+    pub(super) fn control_source(&self) -> Option<&ControlDocument> {
+        match &self.preview {
+            Some(preview) => preview.control.as_deref(),
+            None => self.target_control.as_deref(),
+        }
+    }
+
     fn is_file_message(message: &Message) -> bool {
         matches!(
             message,
             Message::ImportFailed(..)
+                | Message::ImportFormat(..)
+                | Message::SourceXmlExport(..)
                 | Message::ProfileExported
                 | Message::ExportTooLarge
                 | Message::ExportFailed(_)
@@ -365,8 +415,10 @@ impl Library {
         let l = self.language;
         let mut text = message.render(l);
         let failed = !matches!(message, Message::ProfileExported);
-        if matches!(message, Message::ImportFailed(..))
-            && let Some(preview) = &self.preview
+        if matches!(
+            message,
+            Message::ImportFailed(..) | Message::ImportFormat(..)
+        ) && let Some(preview) = &self.preview
         {
             let active = preview
                 .file
@@ -568,8 +620,8 @@ impl Library {
     pub(super) fn file(&mut self, command: FileCommand, cx: &mut Context<Self>) {
         match command {
             FileCommand::Import => self.import(cx),
-            FileCommand::ExportText => self.export(false, cx),
-            FileCommand::ExportXml => self.export(true, cx),
+            FileCommand::ExportText => self.export(false, None, cx),
+            FileCommand::ExportXml => self.export(true, None, cx),
         }
     }
 
@@ -593,21 +645,19 @@ impl Library {
                 match result {
                     Ok(Ok(Some(paths))) => {
                         if let Some(path) = paths.first() {
-                            match read_bounded(path, MAX_FILE)
+                            match read_through_limit(path, MAX_FILE)
                                 .map_err(|_| Message::ImportFailed(
-                                    "Import failed. Check file permissions and the 1 MiB size limit.",
-                                    "Import nie powiódł się. Sprawdź uprawnienia do pliku i limit rozmiaru 1 MiB.",
+                                    "Import failed. Check that the selected file is readable.",
+                                    "Import nie powiódł się. Sprawdź, czy można odczytać wybrany plik.",
                                 ))
-                                .and_then(|bytes| profiles::parse(&bytes).map_err(|_| Message::ImportFailed(
-                                    "Import failed. Check the filters and use Equalizer APO text or FiiO DSP XML.",
-                                    "Import nie powiódł się. Sprawdź filtry i użyj pliku tekstowego Equalizer APO lub XML FiiO DSP.",
-                                )))
+                                .and_then(|bytes| profiles::import(&bytes).map_err(Message::ImportFormat))
                             {
-                                Ok(profile) => {
+                                Ok(imported) => {
                                     this.message = None;
-                                    this.show_preview(profile, None, cx);
+                                    this.show_preview(imported.profile, None, cx);
                                     if let Some(preview) = &mut this.preview {
                                         preview.file = path.file_name().map(|name| name.to_string_lossy().into_owned());
+                                        preview.control = imported.control.map(Arc::new);
                                     }
                                 }
                                 Err(message) => this.message = Some(message),
@@ -627,11 +677,20 @@ impl Library {
         })
         .detach();
     }
-    fn export(&mut self, xml: bool, cx: &mut Context<Self>) {
+    fn export(&mut self, xml: bool, rename: Option<&str>, cx: &mut Context<Self>) {
         let Some(profile) = self.export_profile() else {
             return;
         };
-        let data = if xml {
+        let data = if xml && let Some(control) = self.control_source() {
+            match control.export(profile, rename) {
+                Ok(data) => data,
+                Err(error) => {
+                    self.message = Some(Message::SourceXmlExport(error));
+                    cx.notify();
+                    return;
+                }
+            }
+        } else if xml {
             let name = self.name.read(cx).value();
             if name.len() > 256 {
                 self.message = Some(Message::NameTooLong);
@@ -639,9 +698,16 @@ impl Library {
                 cx.notify();
                 return;
             }
-            profiles::xml(profile, &name)
+            if !profiles::valid_xml_text(&name) {
+                self.message = Some(Message::SourceXmlExport(
+                    profiles::ControlExportError::InvalidName,
+                ));
+                cx.notify();
+                return;
+            }
+            profiles::xml(profile, &name).into_bytes()
         } else {
-            profiles::text(profile)
+            profiles::text(profile).into_bytes()
         };
         if data.len() as u64 > MAX_FILE {
             self.message = Some(Message::ExportTooLarge);
@@ -675,6 +741,53 @@ impl Library {
         })
         .detach();
     }
+
+    fn xml_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
+        let control = self.control_source()?;
+        let l = self.language;
+        let model = format!("FiiO Control 0.0.1 · {}", control.model());
+        let name = format!("{}: {}", l.tr("XML name", "Nazwa XML"), control.name());
+        let description = format!("{}: {}", l.tr("Description", "Opis"), control.description());
+        let input = self
+            .xml_name
+            .get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx)));
+        let input_label = l.tr("New XML name", "Nowa nazwa XML");
+        let row = h_flex()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .child(input_label)
+            .child(
+                Input::new(input)
+                    .id("xml-rename-name")
+                    .aria_label(input_label)
+                    .w(px(224.)),
+            )
+            .child(
+                Button::new("xml-rename-export")
+                    .label(l.tr("Export XML with new name…", "Eksportuj XML z nową nazwą…"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(input) = &this.xml_name {
+                            let name = input.read(cx).value();
+                            this.export(true, Some(&name), cx);
+                        }
+                    })),
+            );
+        Some(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    status_text("xml-model", model)
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(status_text("xml-source-name", name).truncate())
+                .child(status_text("xml-description", description).truncate())
+                .child(focus_row("xml-rename-row", row)),
+        )
+    }
 }
 
 impl Render for Library {
@@ -682,6 +795,8 @@ impl Render for Library {
         let l = self.language;
         let can_export = self.export_profile().is_some();
         let muted = cx.theme().muted_foreground;
+        let source_xml = self.control_source().is_some();
+        let xml_panel = self.xml_panel(window, cx);
         let section = |id: &'static str, label: &'static str| {
             status_text(id, label)
                 .text_lg()
@@ -711,7 +826,12 @@ impl Render for Library {
             .child(focus_row("exchange-tools", h_flex().flex_wrap().gap_2().items_center()
                 .child(Button::new("library-import").label(l.tr("Import…", "Importuj…")).on_click(cx.listener(|this, _, _, cx| this.file(FileCommand::Import, cx))))
                 .child(Button::new("library-export-text").label(l.tr("Export text…", "Eksportuj tekst…")).disabled(!can_export).on_click(cx.listener(|this, _, _, cx| this.file(FileCommand::ExportText, cx))))
-                .child(Button::new("library-export-xml").label(l.tr("Export XML…", "Eksportuj XML…")).disabled(!can_export).on_click(cx.listener(|this, _, _, cx| this.file(FileCommand::ExportXml, cx))))))
+                .child(Button::new("library-export-xml").label(if source_xml {
+                    l.tr("Export source XML…", "Eksportuj źródłowy XML…")
+                } else {
+                    l.tr("Export new XML…", "Eksportuj nowy XML…")
+                }).disabled(!can_export).on_click(cx.listener(|this, _, _, cx| this.file(FileCommand::ExportXml, cx))))))
+            .when_some(xml_panel, |view, panel| view.child(panel))
             .when_some(self.message.as_ref().filter(|m| !Self::is_file_message(m)), |view, message| {
                 view.child(status_text("library-message", message.render(l))
                     .when(matches!(message, Message::Detail(..)), |row| row.text_color(cx.theme().danger)))
@@ -746,6 +866,21 @@ impl Render for Library {
             } else {
                 l.tr("Preview", "Podgląd")
             };
+            let preview = Self::preview_button(
+                ("local-preview", index),
+                expanded,
+                window,
+                cx,
+                move |this, cx| {
+                    if let Some(item) = this.items.get(index) {
+                        let profile = item.profile.clone();
+                        this.show_preview(profile, None, cx);
+                        if let Some(preview) = &mut this.preview {
+                            preview.local = Some(index);
+                        }
+                    }
+                },
+            );
             let row = focus_row(
                 ("local-row", index),
                 h_flex()
@@ -755,22 +890,9 @@ impl Render for Library {
                     .items_center()
                     .child(div().flex_1().min_w_0().child(item.name.clone()))
                     .child(
-                        Button::new(("local-preview", index))
+                        preview
                             .label(action)
-                            .aria_expanded(expanded)
-                            .accessibility_label(format!("{}: {}", action, item.name))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if expanded {
-                                    this.clear_preview();
-                                    cx.notify();
-                                } else if let Some(item) = this.items.get(index) {
-                                    let profile = item.profile.clone();
-                                    this.show_preview(profile, None, cx);
-                                    if let Some(preview) = &mut this.preview {
-                                        preview.local = Some(index);
-                                    }
-                                }
-                            })),
+                            .accessibility_label(format!("{}: {}", action, item.name)),
                     )
                     .child(
                         Button::new(("local-delete", index))
@@ -884,20 +1006,19 @@ impl Render for Library {
                     .items_center()
                     .child(div().flex_1().min_w_0().child(title))
                     .child(
-                        Button::new(("online-preview", index))
-                            .label(action)
-                            .aria_expanded(expanded)
-                            .when(expanded, |button| button.secondary())
-                            .accessibility_label(preview)
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if expanded {
-                                    this.clear_preview();
-                                    cx.notify();
-                                } else {
-                                    this.fetch(index, cx);
-                                }
-                            })),
+                        Self::preview_button(
+                            ("online-preview", index),
+                            expanded,
+                            window,
+                            cx,
+                            move |this, cx| {
+                                this.fetch(index, cx);
+                            },
+                        )
+                        .label(action)
+                        .when(expanded, |button| button.secondary())
+                        .accessibility_label(preview)
+                        .disabled(self.busy),
                     ),
             );
             view = if expanded {
@@ -925,6 +1046,33 @@ impl Render for Library {
 }
 
 impl Library {
+    fn preview_button(
+        id: (&'static str, usize),
+        expanded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        open: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Button {
+        let focus = window
+            .use_keyed_state(id, cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        Button::new(id)
+            .aria_expanded(expanded)
+            .track_focus(&focus)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                // GPUI Kit leaves mouse focus on the previous control, which may be
+                // on a hidden page. Anchor Tab here, not when a download finishes.
+                focus.focus(window, cx);
+                if expanded {
+                    this.clear_preview();
+                    cx.notify();
+                } else {
+                    open(this, cx);
+                }
+            }))
+    }
+
     fn local_confirmation(&self, pending: &PendingLocal, cx: &mut Context<Self>) -> Div {
         let l = self.language;
         let (question, name, action) = match pending {
@@ -1232,6 +1380,11 @@ impl Library {
                             cx.emit(Replace {
                                 stamp: *stamp,
                                 profile: preview.profile.clone(),
+                                control: if this.hardware {
+                                    None
+                                } else {
+                                    preview.control.clone()
+                                },
                             });
                             this.confirm = false;
                             cx.notify();
@@ -1281,12 +1434,22 @@ mod tests {
     #[test]
     fn deleting_another_row_keeps_the_preview_as_the_export_source() {
         for removed in 0..3 {
-            let mut items = vec![saved("A", 0), saved("B", 10), saved("C", 20)];
+            let mut items = [("Flat", 0), ("Boost 1 dB", 10), ("Boost 2 dB", 20)]
+                .into_iter()
+                .map(|(name, preamp)| SavedProfile {
+                    name: name.into(),
+                    profile: Profile {
+                        preamp,
+                        ..Profile::flat()
+                    },
+                })
+                .collect::<Vec<_>>();
             let preview = Preview {
                 profile: items[1].profile.clone(),
                 local: Some(1),
                 result: None,
                 file: None,
+                control: None,
                 reveal: false,
             };
             let pending = PendingLocal::Delete {
@@ -1302,7 +1465,7 @@ mod tests {
             } else {
                 let preview = remaining.unwrap();
                 let row = &items[preview.local.unwrap()];
-                assert_eq!(row.name, "B");
+                assert_eq!(row.name, "Boost 1 dB");
                 assert_eq!(preview.profile.preamp, 10);
                 assert_eq!(row.profile, preview.profile);
             }
