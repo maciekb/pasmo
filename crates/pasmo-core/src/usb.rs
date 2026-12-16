@@ -269,10 +269,46 @@ fn bcd_version(bcd: u16) -> Option<Value> {
     ))
 }
 
+#[derive(Clone, Copy)]
+struct Firmware {
+    descriptor: Option<Value>,
+    effective: Option<Value>,
+}
+
+impl Firmware {
+    fn new(descriptor: Option<Value>) -> Self {
+        Self {
+            descriptor,
+            effective: descriptor,
+        }
+    }
+
+    fn effective(self) -> Option<Value> {
+        self.effective
+    }
+
+    fn success(&mut self, value: Value) {
+        self.effective = Some(value);
+    }
+
+    fn fallback(&mut self, error: Error) -> Result<Value, Error> {
+        if let Some(descriptor) = self.descriptor
+            && matches!(
+                error,
+                Error::Timeout | Error::InvalidReply | Error::Unsupported | Error::Rejected
+            )
+        {
+            self.effective = Some(descriptor);
+            return Ok(descriptor);
+        }
+        Err(error)
+    }
+}
+
 struct Device {
     handle: HidDevice,
     model: Model,
-    firmware: Option<Value>,
+    firmware: Firmware,
     input_size: usize,
     output_size: usize,
     sequence: u16,
@@ -309,7 +345,7 @@ fn open_blocking(endpoint: &Endpoint) -> Result<Device, Error> {
     Ok(Device {
         handle,
         model: endpoint.model,
-        firmware,
+        firmware: Firmware::new(firmware),
         input_size,
         output_size,
         sequence: 0,
@@ -479,18 +515,18 @@ impl Device {
         field: Field,
         value: Option<Value>,
     ) -> Result<Option<Value>, Error> {
-        let request = request(field, value, self.model, self.firmware)?;
+        let request = request(field, value, self.model, self.firmware.effective())?;
         let firmware_read = field == Field::Firmware && value.is_none();
         let result = self.exchange_request(field, value, request);
         if firmware_read && self.model == Model::Btr17 {
             match result {
                 Ok(Some(firmware)) => {
-                    self.firmware = Some(firmware);
+                    self.firmware.success(firmware);
                     return Ok(Some(firmware));
                 }
                 Err(Error::Disconnected) => return Err(Error::Disconnected),
                 Err(error) => {
-                    return match recover_firmware(error, self.firmware) {
+                    return match self.firmware.fallback(error) {
                         Ok(firmware) => {
                             self.fenced = false;
                             Ok(Some(firmware))
@@ -582,18 +618,6 @@ fn take_sequence(sequence: &mut u16) -> u16 {
     let current = *sequence;
     *sequence = sequence.wrapping_add(1);
     current
-}
-
-fn recover_firmware(error: Error, descriptor: Option<Value>) -> Result<Value, Error> {
-    if let Some(firmware) = descriptor
-        && matches!(
-            error,
-            Error::Timeout | Error::InvalidReply | Error::Unsupported | Error::Rejected
-        )
-    {
-        return Ok(firmware);
-    }
-    Err(error)
 }
 
 enum Command {
@@ -877,23 +901,53 @@ mod tests {
             ),
             Ok(Some(Value::Firmware(1, 34)))
         );
-        let descriptor = Some(Value::Firmware(1, 31));
-        for error in [
-            Error::Timeout,
-            Error::InvalidReply,
-            Error::Unsupported,
-            Error::Rejected,
-        ] {
+        let mut firmware = Firmware::new(Some(Value::Firmware(1, 31)));
+        assert_eq!(firmware.effective(), Some(Value::Firmware(1, 31)));
+        firmware.success(Value::Firmware(1, 34));
+        assert_eq!(firmware.effective(), Some(Value::Firmware(1, 34)));
+        let low_band = Band {
+            hz: 1000,
+            gain: -240,
+            q: 100,
+            shape: Shape::Peak,
+        };
+        assert!(
+            request(
+                Field::Band(0),
+                Some(Value::Band(low_band)),
+                Model::Btr17,
+                firmware.effective()
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            firmware.fallback(Error::Timeout),
+            Ok(Value::Firmware(1, 31))
+        );
+        assert_eq!(firmware.effective(), Some(Value::Firmware(1, 31)));
+        assert_eq!(
+            request(
+                Field::Band(0),
+                Some(Value::Band(low_band)),
+                Model::Btr17,
+                firmware.effective()
+            ),
+            Err(Error::InvalidValue)
+        );
+        for error in [Error::InvalidReply, Error::Unsupported, Error::Rejected] {
             assert_eq!(
-                recover_firmware(error, descriptor),
+                Firmware::new(Some(Value::Firmware(1, 31))).fallback(error),
                 Ok(Value::Firmware(1, 31))
             );
         }
         assert_eq!(
-            recover_firmware(Error::Disconnected, descriptor),
+            firmware.fallback(Error::Disconnected),
             Err(Error::Disconnected)
         );
-        assert_eq!(recover_firmware(Error::Timeout, None), Err(Error::Timeout));
+        assert_eq!(
+            Firmware::new(None).fallback(Error::Timeout),
+            Err(Error::Timeout)
+        );
     }
 
     #[test]
