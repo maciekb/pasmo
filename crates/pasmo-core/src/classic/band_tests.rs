@@ -2,6 +2,14 @@ use super::*;
 use crate::session::{Command, Session};
 use tokio::io::DuplexStream;
 
+// Return the peer through the join handle so EOF cannot masquerade as client retirement.
+async fn finish(device: tokio::task::JoinHandle<DuplexStream>) {
+    tokio::time::timeout(Duration::from_secs(3), device)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 const PRESET: &[u8] = &[0xff, 1, 0, 1, 0, 10, 4, 3, 4];
 const SLOT: &[u8] = &[0xff, 1, 0, 3, 0, 10, 132, 3, 0, 4, 8];
 const FIRST: &[u8] = &[0xff, 1, 0, 9, 0, 10, 132, 3, 0, 2, 0, 0, 3, 232, 0, 100, 0];
@@ -37,15 +45,13 @@ async fn duplicate_after_index_four_is_not_the_next_band() {
         peer.write_all(&[FIRST, NEXT].concat()).await.unwrap();
         expect(&mut peer, PRESET).await;
         peer.write_all(SLOT).await.unwrap();
+        peer
     });
     let result = link.read(Field::Band(4)).await;
     eprintln!("index 4, 1000 then 1256 Hz: {result:?}");
     assert_eq!(result, Err(Error::InvalidReply));
     assert_eq!(link.read(Field::Preset).await, Err(Error::Disconnected));
-    tokio::time::timeout(Duration::from_secs(3), device)
-        .await
-        .unwrap()
-        .unwrap();
+    finish(device).await;
 }
 
 // Only the two V1.2 record layouts are documented by protocol fixtures.
@@ -123,7 +129,7 @@ async fn preset_windows() {
                             peer.write_all(&unrelated).await.unwrap();
                             if extra == Some(phase) {
                                 peer.write_all(FIRST).await.unwrap();
-                                return;
+                                break;
                             }
                             let mut preset = SLOT.to_vec();
                             if phase == 1 {
@@ -138,6 +144,7 @@ async fn preset_windows() {
                                 peer.write_all(FIRST).await.unwrap();
                             }
                         }
+                        peer
                     });
                     let result = link.read(Field::Band(index)).await;
                     if extra.is_some() {
@@ -148,10 +155,7 @@ async fn preset_windows() {
                     } else {
                         assert_eq!(result, Ok(peak(1000)));
                     }
-                    tokio::time::timeout(Duration::from_secs(3), device)
-                        .await
-                        .unwrap()
-                        .unwrap();
+                    finish(device).await;
                 }
             }
         }
@@ -174,6 +178,7 @@ async fn confirmation_deadline() {
             expect(&mut peer, PRESET).await;
             tokio::time::advance(Duration::from_millis(delay)).await;
             peer.write_all(SLOT).await.unwrap();
+            peer
         });
         let result = link.read(Field::Band(9)).await;
         eprintln!("last preset after {delay} ms: {result:?}");
@@ -183,10 +188,7 @@ async fn confirmation_deadline() {
             assert_eq!(result, Err(Error::Timeout));
             assert_eq!(link.read(Field::Preset).await, Err(Error::Disconnected));
         }
-        tokio::time::timeout(Duration::from_secs(3), device)
-            .await
-            .unwrap()
-            .unwrap();
+        finish(device).await;
     }
 }
 
@@ -303,14 +305,14 @@ async fn session_requires_a_complete_curve() {
                 edit()
             })
             .await;
-        assert_eq!(result, Err(expected));
         let state = session.state();
-        assert!(state.blocked);
         if matches!(fault, Fault::Rejected | Fault::OtherBank) {
             assert_eq!(state.active.as_ref(), Some(&snapshot));
         } else {
             assert!(state.active.is_none());
         }
+        assert_eq!(result, Err(expected));
+        assert!(state.blocked);
         assert!(session.verified().is_empty());
         assert_eq!(session.execute(edit()).await, Err(Error::Conflict));
         session.execute(Command::Disconnect).await.unwrap();
