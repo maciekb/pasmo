@@ -36,7 +36,8 @@ Acceptance: test with and without an advertised service UUID. Missing services a
 
 ### 4. Offline PEQ editor
 
-- [x] Calculate peak, low-shelf and high-shelf responses at 48 kHz. Test a flat profile, preamp changes and representative frequencies.
+- [x] Calculate peak, low-shelf, high-shelf, band-pass, low-pass, high-pass and all-pass responses at 48 kHz. Test a flat profile, preamp changes and representative frequencies.
+- [x] Expose the four pass-filter types where the model supports them; keep BTR13-only types 3–6 out of other models' edits and previews.
 - [x] Draw a logarithmic 20 Hz to 20 kHz graph. Distinguish the calculated draft from the confirmed curve by line style and color.
 - [x] Share one draft between pointer and keyboard input. Support cancellation without a hardware write.
 - [x] Enforce [route-specific limits](architecture.md#device-specific-constraints) and protect factory presets and Bypass.
@@ -233,5 +234,7 @@ These features have implementations in the development build. Their acceptance t
 | 0.3: desktop platforms | Windows and Linux packages, HID permissions, BlueZ, system tray, Wayland and X11. Opt-in login launch on all platforms. | Read, change and restore settings on each supported route and OS. Check login launch and desktops with no tray. |
 | 0.4: profiles | Local library, Equalizer APO text and FiiO XML exchange, differences, optional AutoEq and FiiO catalogs. | Import and preview work offline without writes. Interrupted replacement reports verified fields and requires a fresh read. |
 | Additional models | BTR13/15 HID, EH11 BLE, K17 serial and LAN, and a separate Classic adapter for BTR7/13/15/17. | Test each model and route independently. Verify full 31-band K17 LAN uploads and RFCOMM on each OS before claiming BTR7 support. |
+
+Development code also includes the GAIA V1.2 Classic frame and status handling, BTR13 filter types 0–6, EH11 configuration versions 1.0–1.3 with a cached handshake firmware value, BTR17 HID firmware command `0x0B` with descriptor fallback, and K17 Serial **Save to device** plus disconnect. Unit tests cover these paths; they remain unverified on hardware.
 
 If BTR7 becomes a first-release requirement, move RFCOMM validation ahead of stage 2. Changing GUI libraries cannot add Bluetooth Classic support to `btleplug`.

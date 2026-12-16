@@ -61,8 +61,12 @@ fn q(s: &str) -> Result<u16> {
 fn shape(s: &str) -> Result<Shape> {
     match s {
         "PK" | "0" => Ok(Shape::Peak),
-        "LSC" | "1" => Ok(Shape::LowShelf),
-        "HSC" | "2" => Ok(Shape::HighShelf),
+        "LSC" | "LS" | "LSQ" | "1" => Ok(Shape::LowShelf),
+        "HSC" | "HS" | "HSQ" | "2" => Ok(Shape::HighShelf),
+        "BP" | "BPQ" | "3" => Ok(Shape::BandPass),
+        "LP" | "LPQ" | "4" => Ok(Shape::LowPass),
+        "HP" | "HPQ" | "5" => Ok(Shape::HighPass),
+        "AP" | "APQ" | "6" => Ok(Shape::AllPass),
         _ => bail!("unsupported filter type"),
     }
 }
@@ -71,14 +75,14 @@ fn code(s: Shape) -> &'static str {
         Shape::Peak => "PK",
         Shape::LowShelf => "LSC",
         Shape::HighShelf => "HSC",
+        Shape::BandPass => "BP",
+        Shape::LowPass => "LP",
+        Shape::HighPass => "HP",
+        Shape::AllPass => "AP",
     }
 }
 fn kind(s: Shape) -> u8 {
-    match s {
-        Shape::Peak => 0,
-        Shape::LowShelf => 1,
-        Shape::HighShelf => 2,
-    }
+    s.code()
 }
 fn hz(s: &str) -> Result<u32> {
     let n = s.parse()?;
@@ -149,16 +153,16 @@ fn parse_text(s: &str) -> Result<Profile> {
             preamp = Some(gain(t[1])?);
         } else {
             ensure!(
-                t.len() == 12
-                    && t[0] == "Filter"
-                    && t[2] == "ON"
-                    && t[4] == "Fc"
-                    && t[6] == "Hz"
-                    && t[7] == "Gain"
-                    && t[9] == "dB"
-                    && t[10] == "Q",
+                t.len() >= 8 && t[0] == "Filter" && t[2] == "ON" && t[4] == "Fc" && t[6] == "Hz",
                 "invalid filter"
             );
+            let filter_shape = shape(t[3])?;
+            let rest = &t[7..];
+            let (filter_gain, quality) = match rest {
+                ["Gain", value, "dB", "Q", q] => (gain(value)?, *q),
+                ["Q", q] if !filter_shape.uses_gain() => (0, *q),
+                _ => bail!("invalid filter parameters"),
+            };
             let index: usize = t[1]
                 .strip_suffix(':')
                 .context("invalid filter number")?
@@ -169,9 +173,9 @@ fn parse_text(s: &str) -> Result<Profile> {
             );
             bands.push(Band {
                 hz: hz(t[5])?,
-                gain: gain(t[8])?,
-                q: q(t[11])?,
-                shape: shape(t[3])?,
+                gain: filter_gain,
+                q: q(quality)?,
+                shape: filter_shape,
             });
         }
     }
@@ -185,21 +189,36 @@ fn parse_text(s: &str) -> Result<Profile> {
 pub fn text(profile: &Profile) -> String {
     let mut out = format!("Preamp: {:.1} dB\n", profile.preamp as f64 / 10.0);
     for (i, b) in profile.bands.iter().enumerate() {
-        out.push_str(&format!(
-            "Filter {}: ON {} Fc {} Hz Gain {:.1} dB Q {:.2}\n",
-            i + 1,
-            code(b.shape),
-            b.hz,
-            b.gain as f64 / 10.0,
-            b.q as f64 / 100.0
-        ));
+        if b.shape.uses_gain() {
+            out.push_str(&format!(
+                "Filter {}: ON {} Fc {} Hz Gain {:.1} dB Q {:.2}\n",
+                i + 1,
+                code(b.shape),
+                b.hz,
+                b.gain as f64 / 10.0,
+                b.q as f64 / 100.0
+            ));
+        } else {
+            out.push_str(&format!(
+                "Filter {}: ON {} Fc {} Hz Q {:.2}\n",
+                i + 1,
+                code(b.shape),
+                b.hz,
+                b.q as f64 / 100.0
+            ));
+        }
     }
     out
 }
 pub fn xml(profile: &Profile, name: &str) -> String {
     let name = quick_xml::escape::escape(name).replace('\r', "&#13;");
+    let model = if profile.bands.iter().any(|b| b.shape.code() > 2) {
+        "FIIO BTR13"
+    } else {
+        "FIIO BTR17"
+    };
     let mut out = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<FiiO_DSP model=\"FIIO BTR17\" version=\"0.0.1\"><module name=\"EQ\"><eqGroup><param name=\"masterGain\">{:.1}</param><eqList>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<FiiO_DSP model=\"{model}\" version=\"0.0.1\"><module name=\"EQ\"><eqGroup><param name=\"masterGain\">{:.1}</param><eqList>",
         profile.preamp as f64 / 10.0
     );
     for (i, b) in profile.bands.iter().enumerate() {
@@ -468,6 +487,60 @@ mod tests {
         assert_eq!(parse(text(&p).as_bytes()).unwrap(), p);
         assert_eq!(parse(xml(&p, "A & <B>").as_bytes()).unwrap(), p);
     }
+    #[test]
+    fn new_filter_shapes_roundtrip_and_xml_header_uses_btr13() {
+        let profile = Profile {
+            preamp: -10,
+            bands: vec![
+                Band {
+                    hz: 1000,
+                    gain: 0,
+                    q: 70,
+                    shape: Shape::BandPass,
+                },
+                Band {
+                    hz: 200,
+                    gain: 0,
+                    q: 70,
+                    shape: Shape::LowPass,
+                },
+                Band {
+                    hz: 8000,
+                    gain: 0,
+                    q: 70,
+                    shape: Shape::HighPass,
+                },
+                Band {
+                    hz: 3000,
+                    gain: 0,
+                    q: 70,
+                    shape: Shape::AllPass,
+                },
+            ],
+        };
+        let text = text(&profile);
+        assert!(text.contains("Filter 1: ON BP Fc 1000 Hz Q 0.70"));
+        assert!(text.contains("Filter 3: ON HP Fc 8000 Hz Q 0.70"));
+        assert_eq!(parse(text.as_bytes()).unwrap(), profile);
+        let document = xml(&profile, "BTR13");
+        assert!(document.contains("model=\"FIIO BTR13\" version=\"0.0.1\""));
+        assert!(document.contains("<param name=\"type\">3</param>"));
+        assert_eq!(parse(document.as_bytes()).unwrap(), profile);
+        assert!(xml(&sample(), "BTR17").contains("model=\"FIIO BTR17\""));
+        assert_eq!(parse(xml(&sample(), "BTR17").as_bytes()).unwrap(), sample());
+    }
+
+    #[test]
+    fn apo_text_accepts_new_filter_aliases_and_q_only_lines() {
+        let apo = "Preamp: 0 dB\nFilter 1: ON LPQ Fc 1000 Hz Q 0.70\nFilter 2: ON BP Fc 500 Hz Gain 1.0 dB Q 2.00\nFilter 3: ON APQ Fc 2000 Hz Q 1.00\n";
+        let profile = parse(apo.as_bytes()).unwrap();
+        assert_eq!(profile.bands[0].shape, Shape::LowPass);
+        assert_eq!(profile.bands[0].gain, 0);
+        assert_eq!(profile.bands[1].shape, Shape::BandPass);
+        assert_eq!(profile.bands[1].gain, 10);
+        assert_eq!(profile.bands[2].shape, Shape::AllPass);
+    }
+
     #[test]
     fn rejects_bad_values_and_filters() {
         assert!(parse(b"Preamp: NaN dB\nFilter 1: ON PK Fc 1 Hz Gain 0 dB Q 1").is_err());

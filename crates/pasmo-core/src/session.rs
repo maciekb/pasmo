@@ -88,8 +88,12 @@ impl Snapshot {
                 .is_some()
     }
 
-    pub fn peak_only(&self) -> bool {
+    pub fn legacy_curve_requires_custom(&self) -> bool {
         self.endpoint.route == Route::Classic && self.endpoint.model != Model::Btr17
+    }
+
+    pub fn supports_shape(&self, shape: Shape) -> bool {
+        self.endpoint.model.supports_shape(shape)
     }
 
     pub fn min_gain(&self) -> i16 {
@@ -122,7 +126,7 @@ impl Snapshot {
                 if (20..=20000).contains(&hz)
                     && (self.min_gain()..=120).contains(&gain)
                     && (25..=800).contains(&q)
-                    && (!self.peak_only() || shape == Shape::Peak) => {}
+                    && self.supports_shape(shape) => {}
             (Field::Preamp, Value::Number(-120..=120))
             | (Field::Balance, Value::Number(-12..=12))
             | (Field::Volume, Value::Number(0..=120))
@@ -222,7 +226,7 @@ impl Connection {
                 (Model::K17, _, 17 | 255)
                     | (Model::Btr13 | Model::Btr15, _, 11 | 240)
                     | (Model::Btr17, Route::Classic | Route::Ble, 240)
-            ) && (!self.data.peak_only() || self.data.editable());
+            ) && (!self.data.legacy_curve_requires_custom() || self.data.editable());
         }
         if model != Model::K17 {
             self.fetch(Field::Eq).await?;
@@ -358,6 +362,9 @@ pub enum Command {
         revision: u64,
         profile: Profile,
     },
+    Save {
+        revision: u64,
+    },
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
@@ -453,7 +460,10 @@ impl Session {
             }
             other => other,
         };
-        let writing = matches!(command, Command::Set { .. } | Command::Replace { .. });
+        let writing = matches!(
+            command,
+            Command::Set { .. } | Command::Replace { .. } | Command::Save { .. }
+        );
         if writing && (self.blocked || self.settling || self.mismatch()) {
             return Err(Error::Conflict);
         }
@@ -559,6 +569,34 @@ impl Session {
     async fn run(&mut self, command: Command) -> Result<(), Error> {
         let active = self.active.as_mut().ok_or(Error::Disconnected)?;
         let (revision, changes) = match command {
+            Command::Save { revision } => {
+                if revision != active.data.revision {
+                    return Err(Error::Stale);
+                }
+                if active.data.endpoint.model != Model::K17
+                    || active.data.endpoint.route != Route::Serial
+                {
+                    return Err(Error::Unsupported);
+                }
+                let Some(Value::Number(preset)) = active.data.value(Field::Preset) else {
+                    return Err(Error::Unavailable);
+                };
+                if !(7..=0x10).contains(&preset) || !active.data.editable() {
+                    return Err(Error::Denied);
+                }
+                active.check_preset().await?;
+                match active.link.save(preset).await {
+                    Ok(()) => return Ok(()),
+                    Err(
+                        error @ (Error::Rejected
+                        | Error::InvalidValue
+                        | Error::Denied
+                        | Error::Unsupported
+                        | Error::Stale),
+                    ) => return Err(error),
+                    Err(_) => return Err(Error::UnknownOutcome),
+                }
+            }
             Command::Set {
                 revision,
                 field,

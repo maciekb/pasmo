@@ -12,7 +12,8 @@ type Reply = oneshot::Sender<Result<Value, Error>>;
 enum Command {
     Read(Field, Reply),
     Write(Field, Value, Option<i32>, Reply),
-    Close,
+    Save(i32, Reply),
+    Close(Option<oneshot::Sender<()>>),
 }
 struct Serial {
     tx: mpsc::Sender<Command>,
@@ -79,7 +80,21 @@ pub(super) async fn open(endpoint: &Endpoint) -> Result<Box<dyn Link>, Error> {
                 Ok(Command::Write(f, v, preset, reply)) => {
                     let _ = reply.send(serial.write(f, v, preset).map(|_| v));
                 }
-                Ok(Command::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Ok(Command::Save(preset, reply)) => {
+                    let result = serial.save(preset);
+                    let _ = reply.send(result.map(|()| Value::Number(preset)));
+                }
+                Ok(Command::Close(done)) => {
+                    let _ = serial.disconnect();
+                    if let Some(done) = done {
+                        let _ = done.send(());
+                    }
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = serial.disconnect();
+                    break;
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if serial.ack(&packet(0xa7, 0, 0x30, &[0x66, 0])).is_err() {
                         break;
@@ -116,8 +131,19 @@ impl Link for Serial {
         rx.await.map_err(|_| Error::Disconnected)??;
         Ok(())
     }
+    async fn save(&mut self, preset: i32) -> Result<(), Error> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Command::Save(preset, tx))
+            .map_err(|_| Error::Disconnected)?;
+        rx.await.map_err(|_| Error::Disconnected)??;
+        Ok(())
+    }
     async fn close(&mut self) {
-        let _ = self.tx.send(Command::Close);
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(Command::Close(Some(tx))).is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), rx).await;
+        }
     }
 }
 fn packet(cmd: u8, module: u8, address: u8, payload: &[u8]) -> Vec<u8> {
@@ -144,12 +170,13 @@ fn decode_band(raw: &[u8]) -> Result<Band, Error> {
     if raw.len() != 10 {
         return Err(Error::InvalidReply);
     }
-    let shape = match le(raw) {
-        0 => Shape::Peak,
-        1 => Shape::LowShelf,
-        2 => Shape::HighShelf,
-        _ => return Err(Error::InvalidReply),
-    };
+    let shape = u8::try_from(le(raw))
+        .ok()
+        .and_then(Shape::from_code)
+        .ok_or(Error::InvalidReply)?;
+    if !Model::K17.supports_shape(shape) {
+        return Err(Error::InvalidReply);
+    }
     let hz = *FREQUENCIES
         .get(usize::from(le(&raw[2..])))
         .ok_or(Error::InvalidReply)?;
@@ -184,11 +211,10 @@ fn encode_band(band: Band) -> Result<[u8; 10], Error> {
     {
         return Err(Error::InvalidValue);
     }
-    let kind = match band.shape {
-        Shape::Peak => 0u16,
-        Shape::LowShelf => 1,
-        Shape::HighShelf => 2,
-    };
+    if !Model::K17.supports_shape(band.shape) {
+        return Err(Error::InvalidValue);
+    }
+    let kind = u16::from(band.shape.code());
     let q = nearest(Q_VALUES, f64::from(band.q) / 100.0) as u16;
     let values = [
         kind,
@@ -368,6 +394,35 @@ impl Worker {
             _ => Err(Error::Unsupported),
         }
     }
+    fn save(&mut self, preset: i32) -> Result<(), Error> {
+        let packet = save_packet(preset)?;
+        let live = i32::from(self.preset()?);
+        if live != preset {
+            return Err(Error::Stale);
+        }
+        match self.ack(&packet) {
+            Ok(()) => Ok(()),
+            Err(Error::Rejected) => Err(Error::Rejected),
+            Err(_) => Err(Error::UnknownOutcome),
+        }
+    }
+    fn disconnect(&mut self) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::Disconnected);
+        }
+        self.ack(&disconnect_packet())
+    }
+}
+
+fn save_packet(preset: i32) -> Result<Vec<u8>, Error> {
+    if !(7..=0x10).contains(&preset) {
+        return Err(Error::Denied);
+    }
+    Ok(packet(0xa7, 0, 1, &(preset as u16).to_le_bytes()))
+}
+
+fn disconnect_packet() -> Vec<u8> {
+    packet(0xa7, 0, 0x30, &[0xaa, 0])
 }
 #[cfg(test)]
 mod tests {
@@ -393,6 +448,20 @@ mod tests {
         );
         assert_eq!(decode_band(&encode_band(b).unwrap()).unwrap(), b);
     }
+    #[test]
+    fn save_and_disconnect_packets() {
+        assert_eq!(
+            save_packet(8),
+            Ok(vec![0xfc, 0xfa, 6, 0, 0xa7, 0, 1, 8, 0, 0x56])
+        );
+        assert_eq!(save_packet(2), Err(Error::Denied));
+        assert_eq!(save_packet(0x11), Err(Error::Denied));
+        assert_eq!(
+            disconnect_packet(),
+            [0xfc, 0xfa, 6, 0, 0xa7, 0, 0x30, 0xaa, 0, 0x87]
+        );
+    }
+
     #[test]
     fn invalid_codes_rejected() {
         assert_eq!(

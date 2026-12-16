@@ -1,6 +1,6 @@
 use std::{net::Ipv4Addr, time::Duration};
 
-use crate::{Band, Endpoint, Error, Field, Link, Shape, Value};
+use crate::{Band, Endpoint, Error, Field, Link, Model, Shape, Value};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -48,12 +48,14 @@ fn preset_valid(p: u16) -> bool {
     p <= 6 || (0xa0..=0xa9).contains(&p) || p == 0xff
 }
 fn shape(code: u16) -> Result<Shape, Error> {
-    match code {
-        0 => Ok(Shape::Peak),
-        1 => Ok(Shape::LowShelf),
-        2 => Ok(Shape::HighShelf),
-        _ => Err(Error::InvalidReply),
+    let shape = u8::try_from(code)
+        .ok()
+        .and_then(Shape::from_code)
+        .ok_or(Error::InvalidReply)?;
+    if !Model::K17.supports_shape(shape) {
+        return Err(Error::InvalidReply);
     }
+    Ok(shape)
 }
 fn decode_band(raw: &[u8]) -> Result<Band, Error> {
     if raw.len() != 14 {
@@ -92,11 +94,10 @@ fn encode_band(b: Band) -> Result<String, Error> {
     let frequency = (1.0 + 120.0 * (f64::from(b.hz) / 20.0).log10())
         .round()
         .clamp(1.0, 360.0) as u16;
-    let kind = match b.shape {
-        Shape::Peak => 0,
-        Shape::LowShelf => 1,
-        Shape::HighShelf => 2,
-    };
+    if !Model::K17.supports_shape(b.shape) {
+        return Err(Error::InvalidValue);
+    }
+    let kind = b.shape.code();
     Ok(format!(
         "{:04X}{frequency:04X}{:04X}{kind:02X}",
         120 + b.gain / 2,

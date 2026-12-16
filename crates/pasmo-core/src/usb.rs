@@ -360,6 +360,7 @@ fn request(
     firmware: Option<Value>,
 ) -> Result<(u8, Vec<u8>), Error> {
     match (field, value) {
+        (Field::Firmware, None) if model == Model::Btr17 => Ok((0x0b, vec![])),
         (Field::Preset, None) => Ok((0x16, vec![])),
         (Field::Eq, None) => Ok((0x1a, vec![])),
         (Field::Preamp, None) => Ok((0x17, vec![])),
@@ -386,6 +387,7 @@ fn request(
             if !(20..=20_000).contains(&band.hz)
                 || !(low..=120).contains(&band.gain)
                 || !(25..=800).contains(&band.q)
+                || !model.supports_shape(band.shape)
             {
                 return Err(Error::InvalidValue);
             }
@@ -393,11 +395,7 @@ fn request(
             payload.extend_from_slice(&band.gain.to_be_bytes());
             payload.extend_from_slice(&(band.hz as u16).to_be_bytes());
             payload.extend_from_slice(&band.q.to_be_bytes());
-            payload.push(match band.shape {
-                Shape::Peak => 0,
-                Shape::LowShelf => 1,
-                Shape::HighShelf => 2,
-            });
+            payload.push(band.shape.code());
             Ok((0x15, payload))
         }
         (Field::Band(_), _) | (Field::Preset | Field::Eq | Field::Preamp, Some(_)) => {
@@ -414,6 +412,7 @@ fn reply(field: Field, model: Model, report: &[u8]) -> Result<Option<Value>, Err
         Field::Eq => 0x1a,
         Field::Preamp => 0x17,
         Field::Band(_) => 0x15,
+        Field::Firmware => 0x0b,
         _ => return Err(Error::Unsupported),
     };
     let report = if report.first() == Some(&REPORT_ID) {
@@ -437,16 +436,17 @@ fn reply(field: Field, model: Model, report: &[u8]) -> Result<Option<Value>, Err
         Field::Preamp if payload.len() == 2 => {
             Value::Number(i32::from(i16::from_be_bytes([payload[0], payload[1]])))
         }
+        Field::Firmware if model == Model::Btr17 && payload.len() == 2 => {
+            Value::Firmware(payload[0], payload[1])
+        }
         Field::Band(index) if payload.len() == 8 => {
             if payload[0] != index {
                 return Ok(None);
             }
-            let shape = match payload[7] {
-                0 => Shape::Peak,
-                1 => Shape::LowShelf,
-                2 => Shape::HighShelf,
-                _ => return Err(Error::InvalidReply),
-            };
+            let shape = Shape::from_code(payload[7]).ok_or(Error::InvalidReply)?;
+            if !model.supports_shape(shape) {
+                return Err(Error::InvalidReply);
+            }
             Value::Band(Band {
                 gain: i16::from_be_bytes([payload[1], payload[2]]),
                 hz: u32::from(u16::from_be_bytes([payload[3], payload[4]])),
@@ -479,10 +479,37 @@ impl Device {
         field: Field,
         value: Option<Value>,
     ) -> Result<Option<Value>, Error> {
-        if field == Field::Firmware && value.is_none() {
-            return self.firmware.map(Some).ok_or(Error::Unsupported);
+        let request = request(field, value, self.model, self.firmware)?;
+        let firmware_read = field == Field::Firmware && value.is_none();
+        let result = self.exchange_request(field, value, request);
+        if firmware_read && self.model == Model::Btr17 {
+            match result {
+                Ok(Some(firmware)) => {
+                    self.firmware = Some(firmware);
+                    return Ok(Some(firmware));
+                }
+                Err(Error::Disconnected) => return Err(Error::Disconnected),
+                Err(error) => {
+                    return match recover_firmware(error, self.firmware) {
+                        Ok(firmware) => {
+                            self.fenced = false;
+                            Ok(Some(firmware))
+                        }
+                        Err(error) => Err(error),
+                    };
+                }
+                Ok(None) => return Err(Error::InvalidReply),
+            }
         }
-        let (command, payload) = request(field, value, self.model, self.firmware)?;
+        result
+    }
+
+    fn exchange_request(
+        &mut self,
+        field: Field,
+        value: Option<Value>,
+        (command, payload): (u8, Vec<u8>),
+    ) -> Result<Option<Value>, Error> {
         // Clear queued unsolicited or old reports before issuing a new request.
         let mut input = vec![0; self.input_size + 1];
         for count in 0..=64 {
@@ -498,8 +525,12 @@ impl Device {
                 return Err(Error::Stale);
             }
         }
-        self.sequence = self.sequence.wrapping_add(1);
-        let packet = frame(self.sequence, command, &payload, value.is_some());
+        let packet = frame(
+            take_sequence(&mut self.sequence),
+            command,
+            &payload,
+            value.is_some(),
+        );
         if packet.len() > self.output_size {
             return Err(Error::Unsupported);
         }
@@ -545,6 +576,24 @@ impl Device {
             }
         }
     }
+}
+
+fn take_sequence(sequence: &mut u16) -> u16 {
+    let current = *sequence;
+    *sequence = sequence.wrapping_add(1);
+    current
+}
+
+fn recover_firmware(error: Error, descriptor: Option<Value>) -> Result<Value, Error> {
+    if let Some(firmware) = descriptor
+        && matches!(
+            error,
+            Error::Timeout | Error::InvalidReply | Error::Unsupported | Error::Rejected
+        )
+    {
+        return Ok(firmware);
+    }
+    Err(error)
 }
 
 enum Command {
@@ -802,6 +851,93 @@ mod tests {
                 Some(Value::Firmware(1, 34))
             ),
             Err(Error::InvalidValue)
+        );
+    }
+
+    #[test]
+    fn firmware_command_and_descriptor_fallback() {
+        assert_eq!(
+            request(
+                Field::Firmware,
+                None,
+                Model::Btr17,
+                Some(Value::Firmware(1, 31))
+            ),
+            Ok((0x0b, vec![]))
+        );
+        assert_eq!(
+            request(Field::Firmware, None, Model::Btr15, None),
+            Err(Error::Unsupported)
+        );
+        assert_eq!(
+            reply(
+                Field::Firmware,
+                Model::Btr17,
+                &[7, 0xbb, 0x0b, 0, 0, 0x0b, 2, 1, 34, 0, 0xee]
+            ),
+            Ok(Some(Value::Firmware(1, 34)))
+        );
+        let descriptor = Some(Value::Firmware(1, 31));
+        for error in [
+            Error::Timeout,
+            Error::InvalidReply,
+            Error::Unsupported,
+            Error::Rejected,
+        ] {
+            assert_eq!(
+                recover_firmware(error, descriptor),
+                Ok(Value::Firmware(1, 31))
+            );
+        }
+        assert_eq!(
+            recover_firmware(Error::Disconnected, descriptor),
+            Err(Error::Disconnected)
+        );
+        assert_eq!(recover_firmware(Error::Timeout, None), Err(Error::Timeout));
+    }
+
+    #[test]
+    fn hid_sequence_starts_at_zero() {
+        let mut sequence = 0;
+        assert_eq!(take_sequence(&mut sequence), 0);
+        assert_eq!(take_sequence(&mut sequence), 1);
+        assert_eq!(take_sequence(&mut sequence), 2);
+        sequence = u16::MAX;
+        assert_eq!(take_sequence(&mut sequence), u16::MAX);
+        assert_eq!(take_sequence(&mut sequence), 0);
+    }
+
+    #[test]
+    fn shape_capability_is_model_specific() {
+        assert!(Model::Btr13.supports_shape(Shape::AllPass));
+        assert!(!Model::Btr17.supports_shape(Shape::BandPass));
+        assert_eq!(
+            request(
+                Field::Band(0),
+                Some(Value::Band(Band {
+                    hz: 1000,
+                    gain: 0,
+                    q: 100,
+                    shape: Shape::LowPass,
+                })),
+                Model::Btr15,
+                Some(Value::Firmware(1, 34))
+            ),
+            Err(Error::InvalidValue)
+        );
+        assert!(
+            request(
+                Field::Band(0),
+                Some(Value::Band(Band {
+                    hz: 1000,
+                    gain: 0,
+                    q: 100,
+                    shape: Shape::LowPass,
+                })),
+                Model::Btr13,
+                None
+            )
+            .is_ok()
         );
     }
 

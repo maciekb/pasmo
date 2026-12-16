@@ -31,6 +31,7 @@ pub(super) enum Message {
 pub(super) enum Operation {
     Read,
     Write,
+    Save,
 }
 
 impl Operation {
@@ -38,6 +39,7 @@ impl Operation {
         match self {
             Self::Read => l.tr("Read device", "Odczyt urządzenia"),
             Self::Write => l.tr("Write and verify", "Zapis i weryfikacja"),
+            Self::Save => l.tr("Save to device", "Zapis w urządzeniu"),
         }
     }
 }

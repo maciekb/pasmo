@@ -76,19 +76,64 @@ pub enum Field {
     Input,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Shape {
+    Peak,
+    LowShelf,
+    HighShelf,
+    BandPass,
+    LowPass,
+    HighPass,
+    AllPass,
+}
+
+impl Shape {
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Peak => 0,
+            Self::LowShelf => 1,
+            Self::HighShelf => 2,
+            Self::BandPass => 3,
+            Self::LowPass => 4,
+            Self::HighPass => 5,
+            Self::AllPass => 6,
+        }
+    }
+
+    pub const fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            0 => Self::Peak,
+            1 => Self::LowShelf,
+            2 => Self::HighShelf,
+            3 => Self::BandPass,
+            4 => Self::LowPass,
+            5 => Self::HighPass,
+            6 => Self::AllPass,
+            _ => return None,
+        })
+    }
+
+    pub const fn uses_gain(self) -> bool {
+        matches!(self, Self::Peak | Self::LowShelf | Self::HighShelf)
+    }
+}
+
+impl Model {
+    pub fn supports_shape(self, shape: Shape) -> bool {
+        match self {
+            Self::Btr13 => true,
+            _ => matches!(shape, Shape::Peak | Shape::LowShelf | Shape::HighShelf),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Value {
     Number(i32),
     Flag(bool),
     Band(Band),
     Firmware(u8, u8),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum Shape {
-    Peak,
-    LowShelf,
-    HighShelf,
+    FirmwareVersion(u8, u8, Option<u8>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -152,5 +197,8 @@ trait Link: Send {
     /// checked target, never a new slot discovered during the transaction.
     async fn write(&mut self, field: Field, value: Value, preset: Option<i32>)
     -> Result<(), Error>;
+    async fn save(&mut self, _preset: i32) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
     async fn close(&mut self) {}
 }

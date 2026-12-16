@@ -319,6 +319,17 @@ impl Desktop {
                     cx,
                 ));
         }
+        if s.endpoint.model == Model::K17 && s.endpoint.route == Route::Serial {
+            actions = actions.child(
+                self.action(
+                    "save",
+                    l.tr("Save to device", "Zapisz w urządzeniu"),
+                    move || Command::Save { revision },
+                    cx,
+                )
+                .disabled(disabled || !s.editable()),
+            );
+        }
         view = view.child(focus_row("device-actions", actions));
         let mut info = h_flex().flex_wrap().gap_5();
         for (field, label) in [
@@ -335,6 +346,10 @@ impl Desktop {
         ] {
             let value = match s.value(field) {
                 Some(Value::Firmware(a, b)) => format!("{a}.{b:02}"),
+                Some(Value::FirmwareVersion(a, b, Some(patch))) => {
+                    format!("{a}.{b}.{patch}")
+                }
+                Some(Value::FirmwareVersion(a, b, None)) => format!("{a}.{b}"),
                 Some(Value::Number(n)) if field == Field::Battery => format!("{n}%"),
                 Some(Value::Number(n)) => n.to_string(),
                 _ => continue,

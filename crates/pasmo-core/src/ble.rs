@@ -156,6 +156,7 @@ struct BleLink {
     poisoned: bool,
     closed: bool,
     eh_buffer: Vec<u8>,
+    eh_firmware: Option<Value>,
     firmware: Option<(u8, u8)>,
 }
 impl Drop for BleLink {
@@ -245,14 +246,13 @@ pub(crate) async fn open(endpoint: &Endpoint) -> Result<Box<dyn Link>, Error> {
             poisoned: false,
             closed: false,
             eh_buffer: Vec::new(),
+            eh_firmware: None,
             firmware: None,
         };
         guard.0 = None;
         if model == Model::Eh11 {
             let version = link.eh_exchange(0x0002, &[]).await?;
-            if version != [1, 0] {
-                return Err(Error::InvalidReply);
-            }
+            link.eh_firmware = Some(eh_version(&version)?);
             let name = link.eh_exchange(0x0801, &[]).await?;
             if name != b"\xff\x09FIIO EH11\xff" {
                 return Err(Error::InvalidReply);
@@ -432,10 +432,7 @@ impl BleLink {
                 [v @ 0..=100] => Ok(Value::Number(i32::from(*v))),
                 _ => Err(Error::InvalidReply),
             },
-            Field::Firmware => match self.eh_exchange(0x0802, &[]).await?.as_slice() {
-                [v] => Ok(Value::Number(i32::from(*v))),
-                _ => Err(Error::InvalidReply),
-            },
+            Field::Firmware => self.eh_firmware.ok_or(Error::InvalidReply),
             Field::Band(i) if i < 10 => {
                 let data = self.eh_exchange(0x030d, &[0, 9]).await?;
                 Ok(Value::Band(eh_band(&data, i)?))
@@ -443,6 +440,16 @@ impl BleLink {
             Field::Band(_) => Err(Error::InvalidValue),
             _ => Err(Error::Unsupported),
         }
+    }
+}
+
+fn eh_version(version: &[u8]) -> Result<Value, Error> {
+    match version {
+        [1, 0] => Ok(Value::FirmwareVersion(1, 0, None)),
+        [1, 1] => Ok(Value::FirmwareVersion(1, 1, None)),
+        [1, 1, 1] => Ok(Value::FirmwareVersion(1, 1, Some(1))),
+        [1, 3] => Ok(Value::FirmwareVersion(1, 3, None)),
+        _ => Err(Error::InvalidReply),
     }
 }
 
@@ -461,9 +468,20 @@ fn eh_band(data: &[u8], index: u8) -> Result<crate::Band, Error> {
 impl Link for BleLink {
     async fn read(&mut self, field: Field) -> Result<Value, Error> {
         if self.model == Model::Eh11 {
-            return self.read_eh(field).await;
+            let value = self.read_eh(field).await?;
+            if let Value::Band(band) = value
+                && !self.model.supports_shape(band.shape)
+            {
+                return Err(Error::InvalidReply);
+            }
+            return Ok(value);
         }
         let value = self.gaia_exchange(field, None).await?;
+        if let Value::Band(band) = value
+            && !self.model.supports_shape(band.shape)
+        {
+            return Err(Error::InvalidReply);
+        }
         if let (Field::Firmware, Value::Firmware(major, minor)) = (field, value) {
             self.firmware = Some((major, minor));
         }
@@ -475,7 +493,7 @@ impl Link for BleLink {
             let (Field::Band(index), Value::Band(band)) = (field, value) else {
                 return Err(Error::Unsupported);
             };
-            if index >= 10 || band.gain < -120 {
+            if index >= 10 || band.gain < -120 || !self.model.supports_shape(band.shape) {
                 return Err(Error::InvalidValue);
             }
             let mut payload = vec![index, index];
@@ -488,6 +506,11 @@ impl Link for BleLink {
         }
         // Validate before any other requests, and never broaden a Classic or unknown firmware limit.
         gaia::request(field, Some(value))?;
+        if let (Field::Band(_), Value::Band(band)) = (field, value)
+            && !self.model.supports_shape(band.shape)
+        {
+            return Err(Error::InvalidValue);
+        }
         if let (Field::Band(_), Value::Band(band)) = (field, value)
             && band.gain < -120
             && !self.firmware.is_some_and(|v| v >= (1, 27))
@@ -558,6 +581,21 @@ mod tests {
             discard_pending(&mut notifications),
             Err(Error::Disconnected)
         );
+    }
+
+    #[test]
+    fn eh11_handshake_accepts_only_known_versions() {
+        for (bytes, value) in [
+            (&[1, 0][..], Value::FirmwareVersion(1, 0, None)),
+            (&[1, 1][..], Value::FirmwareVersion(1, 1, None)),
+            (&[1, 1, 1][..], Value::FirmwareVersion(1, 1, Some(1))),
+            (&[1, 3][..], Value::FirmwareVersion(1, 3, None)),
+        ] {
+            assert_eq!(eh_version(bytes), Ok(value));
+        }
+        for bytes in [&[][..], &[1][..], &[1, 2][..], &[1, 4][..], &[2, 0][..]] {
+            assert_eq!(eh_version(bytes), Err(Error::InvalidReply));
+        }
     }
 
     #[test]

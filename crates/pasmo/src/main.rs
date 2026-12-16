@@ -43,6 +43,10 @@ impl Language {
             pasmo_core::Shape::Peak => self.tr("Peak", "Filtr dzwonowy"),
             pasmo_core::Shape::LowShelf => self.tr("Low shelf", "Półkowy dolny"),
             pasmo_core::Shape::HighShelf => self.tr("High shelf", "Półkowy górny"),
+            pasmo_core::Shape::BandPass => self.tr("Band pass", "Środkowoprzepustowy"),
+            pasmo_core::Shape::LowPass => self.tr("Low pass", "Dolnoprzepustowy"),
+            pasmo_core::Shape::HighPass => self.tr("High pass", "Górnoprzepustowy"),
+            pasmo_core::Shape::AllPass => self.tr("All pass", "Wszystkoprzepustowy"),
         }
     }
 
@@ -380,7 +384,7 @@ impl Desktop {
             min_q: 25,
             max_q: 800,
             q_step: 1,
-            peak_only: false,
+            new_filters: true,
             exact_decimal: self.state.active.is_none() && self.offline_control.is_some(),
         };
         let profile = match &self.state.active {
@@ -389,7 +393,7 @@ impl Desktop {
                 limits.editable = s.editable();
                 limits.preamp = s.has_preamp();
                 limits.min_gain = s.min_gain();
-                limits.peak_only = s.peak_only();
+                limits.new_filters = s.supports_shape(pasmo_core::Shape::BandPass);
                 if s.endpoint.route == Route::Serial {
                     limits.step = 2;
                     limits.min_q = 40;
@@ -452,12 +456,18 @@ impl Desktop {
         };
         let probe = matches!(command, Command::Probe);
         let opening = matches!(command, Command::Connect(_));
-        let write = matches!(command, Command::Set { .. } | Command::Replace { .. });
+        let save = matches!(&command, Command::Save { .. });
+        let write = matches!(
+            &command,
+            Command::Set { .. } | Command::Replace { .. } | Command::Save { .. }
+        );
         let applied = match command {
             Command::Set { field, .. } if field != Field::Preset => Some(field),
             _ => None,
         };
-        let stage = if write {
+        let stage = if save {
+            Operation::Save
+        } else if write {
             Operation::Write
         } else {
             Operation::Read
@@ -499,6 +509,9 @@ impl Desktop {
                 }
                 this.state = state;
                 this.message = match result {
+                    Ok(()) if save => {
+                        Some(Message::Text("Saved to device", "Zapisano w urządzeniu"))
+                    }
                     Ok(()) if write => Some(Message::Text(
                         "Verified by readback",
                         "Potwierdzono ponownym odczytem",

@@ -122,16 +122,23 @@ impl ClassicLink {
         }
         let body = crate::gaia::request(field, write)?;
         let request = wrap_v3(&body)?;
-        self.exchange(&request, |frame| {
-            if frame[1] != 3 {
-                return Ok(None);
-            }
-            if frame[3] < 2 {
-                return Err(Error::InvalidReply);
-            }
-            crate::gaia::response(field, write, &frame[4..])
-        })
-        .await
+        let value = self
+            .exchange(&request, |frame| {
+                if frame[1] != 3 {
+                    return Ok(None);
+                }
+                if frame[3] < 2 {
+                    return Err(Error::InvalidReply);
+                }
+                crate::gaia::response(field, write, &frame[4..])
+            })
+            .await?;
+        if let Value::Band(band) = value
+            && !self.model.supports_shape(band.shape)
+        {
+            return Err(Error::InvalidReply);
+        }
+        Ok(value)
     }
 
     async fn gaia_scalar(&mut self, selector: [u8; 3]) -> Result<i32, Error> {
@@ -168,13 +175,21 @@ impl ClassicLink {
         slot: Option<u8>,
     ) -> Result<Value, Error> {
         let (command, payload) = legacy_request(field, write, slot)?;
-        let mut request = vec![0xff, 1, 0, payload.len() as u8, 4, 0xa5];
+        let length = u8::try_from(payload.len() + 1).map_err(|_| Error::InvalidValue)?;
+        let mut request = vec![0xff, 1, 0, length, 0x00, 0x0a, 0x04];
         request.extend_from_slice(&command.to_be_bytes());
         request.extend_from_slice(&payload);
-        self.exchange(&request, |frame| {
-            legacy_response(field, write, slot, command, frame)
-        })
-        .await
+        let value = self
+            .exchange(&request, |frame| {
+                legacy_response(field, write, slot, command, frame)
+            })
+            .await?;
+        if let Value::Band(band) = value
+            && !self.model.supports_shape(band.shape)
+        {
+            return Err(Error::InvalidReply);
+        }
+        Ok(value)
     }
 
     async fn legacy_slot(&mut self) -> Result<u8, Error> {
@@ -256,12 +271,12 @@ fn legacy_request(
             (Field::Band(_), Value::Band(b))
                 if (20..=20_000).contains(&b.hz)
                     && (-120..=120).contains(&b.gain)
-                    && (25..=800).contains(&b.q)
-                    && b.shape == Shape::Peak =>
+                    && (25..=800).contains(&b.q) =>
             {
                 payload.extend_from_slice(&b.gain.to_be_bytes());
                 payload.extend_from_slice(&(b.hz as u16).to_be_bytes());
                 payload.extend_from_slice(&b.q.to_be_bytes());
+                payload.push(b.shape.code());
             }
             _ => return Err(Error::InvalidValue),
         }
@@ -276,18 +291,16 @@ fn legacy_response(
     command: u16,
     frame: &[u8],
 ) -> Result<Option<Value>, Error> {
-    if frame.len() < 8
-        || frame[1] != 1
-        || frame[4..6] != [4, 0xa5]
-        || u16::from_be_bytes([frame[6], frame[7]]) != (command | 0x8000)
-    {
+    if frame.len() < 10 || frame[1] != 1 || frame[4..7] != [0x00, 0x0a, 0x84] {
         return Ok(None);
     }
-    let data = frame.get(8..).ok_or(Error::InvalidReply)?;
-    let (&status, data) = data.split_first().ok_or(Error::InvalidReply)?;
-    if status != 0 {
+    if u16::from_be_bytes([frame[7], frame[9]]) != command {
+        return Ok(None);
+    }
+    if frame[8] != 0 {
         return Err(Error::Rejected);
     }
+    let data = &frame[10..];
     if let Some(value) = write {
         return Ok(Some(value));
     }
@@ -304,20 +317,29 @@ fn legacy_response(
         (Field::Preamp, [s, hi, lo]) if Some(*s) == slot => {
             Value::Number(i32::from(i16::from_be_bytes([*hi, *lo])))
         }
-        (Field::Band(index), [s, i, gh, gl, fh, fl, qh, ql])
-        | (Field::Band(index), [s, i, gh, gl, fh, fl, qh, ql, 0])
-            if Some(*s) == slot && *i == index =>
-        {
-            Value::Band(Band {
-                hz: u32::from(u16::from_be_bytes([*fh, *fl])),
-                gain: i16::from_be_bytes([*gh, *gl]),
-                q: u16::from_be_bytes([*qh, *ql]),
-                shape: Shape::Peak,
-            })
-        }
+        (Field::Band(_), data) => Value::Band(legacy_band(data)?),
         _ => return Err(Error::InvalidReply),
     };
     Ok(Some(value))
+}
+
+fn legacy_band(data: &[u8]) -> Result<Band, Error> {
+    let (record, shape) = if data.len() >= 7 {
+        (
+            &data[..7],
+            Shape::from_code(data[6]).ok_or(Error::InvalidReply)?,
+        )
+    } else if data.len() >= 6 {
+        (&data[..6], Shape::Peak)
+    } else {
+        return Err(Error::InvalidReply);
+    };
+    Ok(Band {
+        gain: i16::from_be_bytes([record[0], record[1]]),
+        hz: u32::from(u16::from_be_bytes([record[2], record[3]])),
+        q: u16::from_be_bytes([record[4], record[5]]),
+        shape,
+    })
 }
 
 #[async_trait::async_trait]
@@ -340,6 +362,11 @@ impl Link for ClassicLink {
         value: Value,
         preset: Option<i32>,
     ) -> Result<(), Error> {
+        if let (Field::Band(_), Value::Band(band)) = (field, value)
+            && !self.model.supports_shape(band.shape)
+        {
+            return Err(Error::InvalidValue);
+        }
         if self.model == Model::Btr17 {
             if let (Field::Band(_), Value::Band(b)) = (field, value)
                 && b.gain < -120
@@ -396,9 +423,19 @@ mod tests {
         assert_eq!(custom_slot(Model::Btr15, 7), None);
     }
 
+    fn legacy_frame(command: u16, status: u8, data: &[u8]) -> Vec<u8> {
+        let length = u8::try_from(data.len() + 2).unwrap();
+        let mut frame = vec![0xff, 1, 0, length, 0x00, 0x0a, 0x84];
+        frame.push((command >> 8) as u8);
+        frame.push(status);
+        frame.push(command as u8);
+        frame.extend_from_slice(data);
+        frame
+    }
+
     #[test]
     fn status_is_not_the_preset_and_ack_must_match() {
-        let reply = [0xff, 1, 0, 2, 4, 0xa5, 0x83, 4, 0, 9];
+        let reply = legacy_frame(0x0304, 0, &[9]);
         assert_eq!(
             legacy_response(Field::Preset, None, None, 0x0304, &reply),
             Ok(Some(Value::Number(9)))
@@ -407,9 +444,25 @@ mod tests {
             legacy_response(Field::Preset, None, None, 0x0301, &reply),
             Ok(None)
         );
-        let denied = [0xff, 1, 0, 1, 4, 0xa5, 0x83, 4, 1];
+        let denied = legacy_frame(0x0304, 1, &[]);
         assert_eq!(
             legacy_response(Field::Preset, None, None, 0x0304, &denied),
+            Err(Error::Rejected)
+        );
+        let ack = legacy_frame(0x1304, 0, &[]);
+        assert_eq!(
+            legacy_response(Field::Preset, Some(Value::Number(9)), None, 0x1304, &ack),
+            Ok(Some(Value::Number(9)))
+        );
+        let rejected_ack = legacy_frame(0x1304, 1, &[]);
+        assert_eq!(
+            legacy_response(
+                Field::Preset,
+                Some(Value::Number(9)),
+                None,
+                0x1304,
+                &rejected_ack
+            ),
             Err(Error::Rejected)
         );
     }
@@ -424,17 +477,47 @@ mod tests {
         };
         assert_eq!(
             legacy_request(Field::Band(3), Some(Value::Band(band)), Some(2)),
-            Ok((0x1302, vec![2, 3, 0xff, 0xdd, 3, 0xe8, 0, 71]))
+            Ok((0x1302, vec![2, 3, 0xff, 0xdd, 3, 0xe8, 0, 71, 0]))
         );
-        let reply = [
-            0xff, 1, 0, 9, 4, 0xa5, 0x83, 2, 0, 2, 3, 0xff, 0xdd, 3, 0xe8, 0, 71,
-        ];
+        let reply = legacy_frame(0x0302, 0, &[0xff, 0xdd, 3, 0xe8, 0, 71, 0]);
         assert_eq!(
             legacy_response(Field::Band(3), None, Some(2), 0x0302, &reply),
             Ok(Some(Value::Band(band)))
         );
         assert_eq!(
             legacy_response(Field::Band(4), None, Some(2), 0x0302, &reply),
+            Ok(Some(Value::Band(band)))
+        );
+    }
+
+    #[test]
+    fn legacy_band_type_byte_roundtrips_and_six_byte_replies_default_to_peak() {
+        let band = Band {
+            hz: 450,
+            gain: 12,
+            q: 200,
+            shape: Shape::BandPass,
+        };
+        assert_eq!(
+            legacy_request(Field::Band(1), Some(Value::Band(band)), Some(0)),
+            Ok((0x1302, vec![0, 1, 0, 12, 1, 0xc2, 0, 200, 3]))
+        );
+        let reply = legacy_frame(0x0302, 0, &[0, 12, 1, 0xc2, 0, 200, 3]);
+        assert_eq!(
+            legacy_response(Field::Band(1), None, Some(0), 0x0302, &reply),
+            Ok(Some(Value::Band(band)))
+        );
+        let reply = legacy_frame(0x0302, 0, &[0, 12, 1, 0xc2, 0, 200]);
+        assert_eq!(
+            legacy_response(Field::Band(1), None, Some(0), 0x0302, &reply),
+            Ok(Some(Value::Band(Band {
+                shape: Shape::Peak,
+                ..band
+            })))
+        );
+        let bad = legacy_frame(0x0302, 0, &[0, 12, 1, 0xc2, 0, 200, 7]);
+        assert_eq!(
+            legacy_response(Field::Band(1), None, Some(0), 0x0302, &bad),
             Err(Error::InvalidReply)
         );
     }
@@ -455,18 +538,50 @@ mod tests {
             poisoned: false,
         };
         let device_task = tokio::spawn(async move {
-            let mut request = [0; 8];
+            let mut request = [0; 9];
             device.read_exact(&mut request).await.unwrap();
-            assert_eq!(request, [0xff, 1, 0, 0, 4, 0xa5, 3, 4]);
-            let frames = [
-                0xff, 1, 0, 2, 4, 0xa5, 0x83, 1, 0, 1, 0xff, 1, 0, 2, 4, 0xa5, 0x83, 4, 0, 7,
-            ];
+            assert_eq!(request, [0xff, 1, 0, 1, 0x00, 0x0a, 0x04, 3, 4]);
+            let frames = [legacy_frame(0x0301, 0, &[1]), legacy_frame(0x0304, 0, &[7])].concat();
             for byte in frames {
                 device.write_all(&[byte]).await.unwrap();
                 tokio::task::yield_now().await;
             }
         });
         assert_eq!(link.read(Field::Preset).await, Ok(Value::Number(7)));
+        device_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_band_write_sends_type_byte_and_accepts_status_only_ack() {
+        let (client, mut device) = tokio::io::duplex(128);
+        let mut link = ClassicLink {
+            io: Box::new(client),
+            model: Model::Btr13,
+            poisoned: false,
+        };
+        let band = Band {
+            hz: 1000,
+            gain: 12,
+            q: 100,
+            shape: Shape::AllPass,
+        };
+        let device_task = tokio::spawn(async move {
+            let mut request = [0; 18];
+            device.read_exact(&mut request).await.unwrap();
+            assert_eq!(
+                request,
+                [
+                    0xff, 1, 0, 10, 0x00, 0x0a, 0x04, 0x13, 0x02, 0, 3, 0, 12, 3, 0xe8, 0, 100, 6
+                ]
+            );
+            device
+                .write_all(&legacy_frame(0x1302, 0, &[]))
+                .await
+                .unwrap();
+        });
+        link.write(Field::Band(3), Value::Band(band), Some(7))
+            .await
+            .unwrap();
         device_task.await.unwrap();
     }
 
@@ -479,20 +594,18 @@ mod tests {
             poisoned: false,
         };
         let device_task = tokio::spawn(async move {
-            let mut preset = [0; 8];
+            let mut preset = [0; 9];
             device.read_exact(&mut preset).await.unwrap();
-            assert_eq!(preset, [0xff, 1, 0, 0, 4, 0xa5, 3, 4]);
+            assert_eq!(preset, [0xff, 1, 0, 1, 0x00, 0x0a, 0x04, 3, 4]);
             device
-                .write_all(&[0xff, 1, 0, 2, 4, 0xa5, 0x83, 4, 0, 8])
+                .write_all(&legacy_frame(0x0304, 0, &[8]))
                 .await
                 .unwrap();
-            let mut band = [0; 10];
+            let mut band = [0; 11];
             device.read_exact(&mut band).await.unwrap();
-            assert_eq!(band, [0xff, 1, 0, 2, 4, 0xa5, 3, 2, 1, 2]);
+            assert_eq!(band, [0xff, 1, 0, 3, 0x00, 0x0a, 0x04, 3, 2, 1, 2]);
             device
-                .write_all(&[
-                    0xff, 1, 0, 9, 4, 0xa5, 0x83, 2, 0, 1, 2, 0, 10, 3, 0xe8, 0, 100,
-                ])
+                .write_all(&legacy_frame(0x0302, 0, &[0, 10, 3, 0xe8, 0, 100, 0]))
                 .await
                 .unwrap();
         });
