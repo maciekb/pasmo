@@ -162,21 +162,28 @@ fn k17_session(preset: i32, unit: &Unit) -> Session {
         .unwrap()
         .values
         .insert(Field::Preset, Value::Number(preset));
-    Session {
-        active: Some(Connection {
-            link: Box::new(unit.clone()),
-            data: Snapshot {
-                endpoint: Endpoint {
-                    id: "serial".into(),
-                    name: "K17".into(),
-                    model: Model::K17,
-                    route: Route::Serial,
+    Session::k17_fixture(preset, Box::new(unit.clone()), false)
+}
+
+impl Session {
+    pub(crate) fn k17_fixture(preset: i32, link: Box<dyn Link>, blocked: bool) -> Self {
+        Session {
+            active: Some(Connection {
+                link,
+                data: Snapshot {
+                    endpoint: Endpoint {
+                        id: "serial".into(),
+                        name: "K17".into(),
+                        model: Model::K17,
+                        route: Route::Serial,
+                    },
+                    revision: 7,
+                    values: HashMap::from([(Field::Preset, Value::Number(preset))]),
                 },
-                revision: 7,
-                values: HashMap::from([(Field::Preset, Value::Number(preset))]),
-            },
-        }),
-        ..Session::default()
+            }),
+            blocked,
+            ..Session::default()
+        }
     }
 }
 

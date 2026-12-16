@@ -587,8 +587,11 @@ impl Session {
                 active.check_preset().await?;
                 match active.link.save(preset).await {
                     Ok(()) => return Ok(()),
+                    // Serial classifies failures after the first possible save byte
+                    // as UnknownOutcome, including a lost worker reply.
                     Err(
-                        error @ (Error::Rejected
+                        error @ (Error::Disconnected
+                        | Error::Rejected
                         | Error::InvalidValue
                         | Error::Denied
                         | Error::Unsupported

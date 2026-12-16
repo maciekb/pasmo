@@ -92,7 +92,9 @@ On the tested BTR17, **EQ OFF** on the device screen stopped EQ reads even thoug
 
 The graph's screen reader summary gives the frequency and gain ranges, identifies the curves and lists changed bands and preamp changes. Use the numbered band buttons and fields to inspect or edit individual values.
 
-The available controls depend on the route and firmware. A K17 LAN edit sends all 31 bands of the active preset, even when only one band changed. Avoid simultaneous edits from another controller. On K17 Serial, after editing a user preset choose **Save to device** in **Device** to commit it; **Disconnect** sends the device disconnect command.
+The available controls depend on the route and firmware. A K17 LAN edit sends all 31 bands of the active preset, even when only one band changed. Avoid simultaneous edits from another controller.
+
+On K17 Serial, choose **Save to device** in **Device** after editing a user preset (slot 7–16). Keep the preset selected. pasmo discards queued replies before saving. **Saved to device** means an acknowledgement arrived in time, not that the settings will survive a power cycle. A delayed reply still in transit can look identical. If confirmation is lost, reconnect and inspect the preset without repeating the save. **Disconnect** sends the disconnect command on a healthy connection.
 
 ### If a write fails
 
