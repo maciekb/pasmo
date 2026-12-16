@@ -24,7 +24,7 @@ pub async fn scan(route: Route) -> Result<Vec<Endpoint>, Error> {
 impl Endpoint {
     async fn open(&self) -> Result<Box<dyn Link>, Error> {
         match self.route {
-            Route::Usb => usb::open(self).await,
+            Route::Usb => usb::open(self, usb::VersionSource::Hid).await,
             Route::Ble => ble::open(self).await,
             Route::Classic => classic::open(self).await,
             Route::Serial | Route::Lan => k17::open(self).await,
@@ -201,6 +201,9 @@ trait Link: Send {
     /// confirmation must return UnknownOutcome, even if the worker exits.
     async fn save(&mut self, _preset: i32) -> Result<(), Error> {
         Err(Error::Unsupported)
+    }
+    async fn retire_firmware_timeout(&mut self) -> bool {
+        false
     }
     async fn close(&mut self) {}
 }

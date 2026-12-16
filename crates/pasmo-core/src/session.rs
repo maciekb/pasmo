@@ -155,7 +155,19 @@ impl Connection {
                 values: HashMap::new(),
             },
         };
-        if let Err(e) = connection.refresh().await {
+        let mut result = connection.refresh().await;
+        let endpoint = &connection.data.endpoint;
+        if result == Err(Error::Timeout)
+            && endpoint.route == Route::Usb
+            && endpoint.model == Model::Btr17
+            && connection.link.retire_firmware_timeout().await
+        {
+            // refresh rolled the incomplete bank back to the empty initial snapshot.
+            connection.link =
+                crate::usb::open(endpoint, crate::usb::VersionSource::Descriptor).await?;
+            result = connection.refresh().await;
+        }
+        if let Err(e) = result {
             connection.link.close().await;
             return Err(e);
         }
@@ -638,4 +650,4 @@ impl Session {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

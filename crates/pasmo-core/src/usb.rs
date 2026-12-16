@@ -270,49 +270,45 @@ fn bcd_version(bcd: u16) -> Option<Value> {
 }
 
 #[derive(Clone, Copy)]
-struct Firmware {
-    descriptor: Option<Value>,
-    effective: Option<Value>,
+pub(super) enum VersionSource {
+    Hid,
+    Descriptor,
 }
 
-impl Firmware {
-    fn new(descriptor: Option<Value>) -> Self {
-        Self {
-            descriptor,
-            effective: descriptor,
-        }
-    }
-
-    fn effective(self) -> Option<Value> {
-        self.effective
-    }
-
-    fn success(&mut self, value: Value) {
-        self.effective = Some(value);
-    }
-
-    fn fallback(&mut self, error: Error) -> Result<Value, Error> {
-        if let Some(descriptor) = self.descriptor
-            && matches!(
-                error,
-                Error::Timeout | Error::InvalidReply | Error::Unsupported | Error::Rejected
-            )
-        {
-            self.effective = Some(descriptor);
-            return Ok(descriptor);
-        }
-        Err(error)
+trait Reports: Send + 'static {
+    fn receive(&mut self, input: &mut [u8], millis: i32) -> Result<usize, Error>;
+    fn send(&mut self, output: &[u8]) -> Result<usize, Error>;
+    fn now(&self) -> Instant {
+        Instant::now()
     }
 }
 
-struct Device {
-    handle: HidDevice,
+impl Reports for HidDevice {
+    fn receive(&mut self, input: &mut [u8], millis: i32) -> Result<usize, Error> {
+        self.read_timeout(input, millis)
+            .map_err(|_| Error::Disconnected)
+    }
+    fn send(&mut self, output: &[u8]) -> Result<usize, Error> {
+        self.write(output).map_err(|_| Error::Disconnected)
+    }
+}
+
+struct Device<H = HidDevice> {
+    handle: H,
     model: Model,
-    firmware: Firmware,
+    firmware: Option<Value>,
+    source: VersionSource,
     input_size: usize,
     output_size: usize,
     sequence: u16,
     fenced: bool,
+}
+
+fn descriptor_version(model: Model, vendor: u16, product: u16, release: u16) -> Option<Value> {
+    match (model, vendor, product) {
+        (Model::Btr17, 0x2972, 0x0088) => bcd_version(release),
+        _ => None,
+    }
 }
 
 fn open_blocking(endpoint: &Endpoint) -> Result<Device, Error> {
@@ -334,18 +330,17 @@ fn open_blocking(endpoint: &Endpoint) -> Result<Device, Error> {
         return Err(Error::Disconnected);
     }
     let (input_size, output_size) = descriptor_sizes(&handle)?.ok_or(Error::Unsupported)?;
-    let firmware = if endpoint.model == Model::Btr17
-        && current.vendor_id() == 0x2972
-        && current.product_id() == 0x0088
-    {
-        bcd_version(current.release_number())
-    } else {
-        None
-    };
+    let firmware = descriptor_version(
+        endpoint.model,
+        current.vendor_id(),
+        current.product_id(),
+        current.release_number(),
+    );
     Ok(Device {
         handle,
         model: endpoint.model,
-        firmware: Firmware::new(firmware),
+        firmware,
+        source: VersionSource::Hid,
         input_size,
         output_size,
         sequence: 0,
@@ -495,7 +490,7 @@ fn reply(field: Field, model: Model, report: &[u8]) -> Result<Option<Value>, Err
     Ok(Some(value))
 }
 
-impl Device {
+impl<H: Reports> Device<H> {
     fn transact(&mut self, field: Field, value: Option<Value>) -> Result<Option<Value>, Error> {
         if self.fenced {
             return Err(Error::Stale);
@@ -515,29 +510,15 @@ impl Device {
         field: Field,
         value: Option<Value>,
     ) -> Result<Option<Value>, Error> {
-        let request = request(field, value, self.model, self.firmware.effective())?;
-        let firmware_read = field == Field::Firmware && value.is_none();
-        let result = self.exchange_request(field, value, request);
-        if firmware_read && self.model == Model::Btr17 {
-            match result {
-                Ok(Some(firmware)) => {
-                    self.firmware.success(firmware);
-                    return Ok(Some(firmware));
-                }
-                Err(Error::Disconnected) => return Err(Error::Disconnected),
-                Err(error) => {
-                    return match self.firmware.fallback(error) {
-                        Ok(firmware) => {
-                            self.fenced = false;
-                            Ok(Some(firmware))
-                        }
-                        Err(error) => Err(error),
-                    };
-                }
-                Ok(None) => return Err(Error::InvalidReply),
-            }
+        let request = request(field, value, self.model, self.firmware)?;
+        if field == Field::Firmware && matches!(self.source, VersionSource::Descriptor) {
+            return self.firmware.map(Some).ok_or(Error::Unsupported);
         }
-        result
+        let result = self.exchange_request(field, value, request)?;
+        if field == Field::Firmware {
+            self.firmware = result;
+        }
+        Ok(result)
     }
 
     fn exchange_request(
@@ -549,10 +530,7 @@ impl Device {
         // Clear queued unsolicited or old reports before issuing a new request.
         let mut input = vec![0; self.input_size + 1];
         for count in 0..=64 {
-            let size = self
-                .handle
-                .read_timeout(&mut input, 0)
-                .map_err(|_| Error::Disconnected)?;
+            let size = self.handle.receive(&mut input, 0)?;
             if size == 0 {
                 break;
             }
@@ -573,10 +551,7 @@ impl Device {
         let mut output = vec![0; self.output_size + 1];
         output[0] = REPORT_ID;
         output[1..1 + packet.len()].copy_from_slice(&packet);
-        let written = self
-            .handle
-            .write(&output)
-            .map_err(|_| Error::Disconnected)?;
+        let written = self.handle.send(&output)?;
         if written != output.len() {
             self.fenced = true;
             return Err(Error::Disconnected);
@@ -584,10 +559,10 @@ impl Device {
         if value.is_some() {
             return Ok(None);
         }
-        let deadline = Instant::now() + REPLY_TIMEOUT;
+        let deadline = self.handle.now() + REPLY_TIMEOUT;
         let mut malformed = false;
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.saturating_duration_since(self.handle.now());
             if remaining.is_zero() {
                 self.fenced = true;
                 return Err(if malformed {
@@ -597,11 +572,8 @@ impl Device {
                 });
             }
             let millis = remaining.as_millis().max(1).min(i32::MAX as u128) as i32;
-            let size = self
-                .handle
-                .read_timeout(&mut input, millis)
-                .map_err(|_| Error::Disconnected)?;
-            if size == 0 {
+            let size = self.handle.receive(&mut input, millis)?;
+            if size == 0 || self.handle.now() >= deadline {
                 continue;
             }
             match reply(field, self.model, &input[..size]) {
@@ -629,6 +601,7 @@ enum Command {
 }
 
 struct UsbLink {
+    worker: Option<std::thread::JoinHandle<bool>>,
     sender: Option<mpsc::Sender<Command>>,
     cancelled: Arc<AtomicBool>,
 }
@@ -680,34 +653,70 @@ impl Link for UsbLink {
     async fn write(&mut self, field: Field, value: Value, _: Option<i32>) -> Result<(), Error> {
         self.transaction(field, Some(value)).await.map(|_| ())
     }
+    async fn retire_firmware_timeout(&mut self) -> bool {
+        // A cancelled operation or a worker timeout is not a HID reply timeout.
+        if self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        self.close().await;
+        let Some(worker) = self.worker.take() else {
+            return false;
+        };
+        matches!(
+            tokio::time::timeout(
+                OPERATION_TIMEOUT,
+                tokio::task::spawn_blocking(move || worker.join())
+            )
+            .await,
+            Ok(Ok(Ok(true)))
+        )
+    }
     async fn close(&mut self) {
         self.cancelled.store(true, Ordering::Release);
         self.sender.take();
     }
 }
 
-pub(crate) async fn open(endpoint: &Endpoint) -> Result<Box<dyn Link>, Error> {
+pub(crate) async fn open(
+    endpoint: &Endpoint,
+    source: VersionSource,
+) -> Result<Box<dyn Link>, Error> {
+    #[cfg(test)]
+    if let Ok(device) = recovery::BUS.try_with(|bus| bus.open(endpoint)) {
+        return worker(device?, source);
+    }
     let endpoint = endpoint.clone();
     let device = with_hid_manager(move || open_blocking(&endpoint)).await?;
+    worker(device, source)
+}
+
+fn worker(mut device: Device<impl Reports>, source: VersionSource) -> Result<Box<dyn Link>, Error> {
     let (sender, receiver) = mpsc::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
     let worker_cancelled = cancelled.clone();
-    std::thread::Builder::new()
+    device.source = source;
+    let worker = std::thread::Builder::new()
         .name("pasmo-usb".into())
         .spawn(move || {
-            let mut device = device;
             while let Ok(Command::Transaction(field, value, response)) = receiver.recv() {
                 if worker_cancelled.load(Ordering::Acquire) {
                     break;
                 }
                 let result = device.transact(field, value);
+                let expired =
+                    field == Field::Firmware && value.is_none() && result == Err(Error::Timeout);
                 if response.send(result).is_err() {
                     break;
                 }
+                if device.fenced {
+                    return expired;
+                }
             }
+            false
         })
         .map_err(|_| Error::Unavailable)?;
     Ok(Box::new(UsbLink {
+        worker: Some(worker),
         sender: Some(sender),
         cancelled,
     }))
@@ -720,6 +729,7 @@ mod tests {
     fn test_link() -> (UsbLink, mpsc::Receiver<Command>) {
         let (sender, receiver) = mpsc::channel();
         let link = UsbLink {
+            worker: None,
             sender: Some(sender),
             cancelled: Arc::new(AtomicBool::new(false)),
         };
@@ -770,6 +780,38 @@ mod tests {
             receiver.try_recv(),
             Err(mpsc::TryRecvError::Empty)
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_deadline_and_cancellation_never_allow_reopening() {
+        for cancel in [false, true] {
+            let (mut link, receiver) = test_link();
+            let start = tokio::time::Instant::now();
+            let mut read = link.read(Field::Firmware);
+            assert!(futures_util::poll!(&mut read).is_pending());
+            let Command::Transaction(Field::Firmware, None, response) =
+                receiver.try_recv().unwrap()
+            else {
+                panic!("expected a firmware read")
+            };
+            if cancel {
+                drop(read);
+            } else {
+                assert_eq!(read.await, Err(Error::Timeout));
+                assert_eq!(start.elapsed(), Duration::from_secs(5));
+            }
+            assert!(response.send(Err(Error::Timeout)).is_err());
+            assert!(!link.retire_firmware_timeout().await);
+            assert_eq!(link.read(Field::Preset).await, Err(Error::Stale));
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            eprintln!(
+                "worker wait {:?}, cancelled={cancel}, no reopening or subsequent command",
+                start.elapsed()
+            );
+        }
     }
 
     #[test]
@@ -901,53 +943,18 @@ mod tests {
             ),
             Ok(Some(Value::Firmware(1, 34)))
         );
-        let mut firmware = Firmware::new(Some(Value::Firmware(1, 31)));
-        assert_eq!(firmware.effective(), Some(Value::Firmware(1, 31)));
-        firmware.success(Value::Firmware(1, 34));
-        assert_eq!(firmware.effective(), Some(Value::Firmware(1, 34)));
-        let low_band = Band {
-            hz: 1000,
-            gain: -240,
-            q: 100,
-            shape: Shape::Peak,
-        };
-        assert!(
-            request(
-                Field::Band(0),
-                Some(Value::Band(low_band)),
-                Model::Btr17,
-                firmware.effective()
-            )
-            .is_ok()
-        );
+        // A descriptor is only a source for a newly opened handle.
         assert_eq!(
-            firmware.fallback(Error::Timeout),
-            Ok(Value::Firmware(1, 31))
+            descriptor_version(Model::Btr17, 0x2972, 0x0088, 0x0131),
+            Some(Value::Firmware(1, 31))
         );
-        assert_eq!(firmware.effective(), Some(Value::Firmware(1, 31)));
-        assert_eq!(
-            request(
-                Field::Band(0),
-                Some(Value::Band(low_band)),
-                Model::Btr17,
-                firmware.effective()
-            ),
-            Err(Error::InvalidValue)
-        );
-        for error in [Error::InvalidReply, Error::Unsupported, Error::Rejected] {
-            assert_eq!(
-                Firmware::new(Some(Value::Firmware(1, 31))).fallback(error),
-                Ok(Value::Firmware(1, 31))
-            );
+        for (model, vid, pid) in [
+            (Model::Btr17, 0x2972, 0x0087),
+            (Model::Btr17, 0x2971, 0x0088),
+            (Model::Btr15, 0x2972, 0x0088),
+        ] {
+            assert_eq!(descriptor_version(model, vid, pid, 0x0134), None);
         }
-        assert_eq!(
-            firmware.fallback(Error::Disconnected),
-            Err(Error::Disconnected)
-        );
-        assert_eq!(
-            Firmware::new(None).fallback(Error::Timeout),
-            Err(Error::Timeout)
-        );
     }
 
     #[test]
@@ -1003,3 +1010,6 @@ mod tests {
         assert!(decode_path("ff0").is_none());
     }
 }
+
+#[cfg(test)]
+mod recovery;
