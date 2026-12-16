@@ -174,6 +174,11 @@ impl Connection {
             Ok(value) => {
                 self.data.values.insert(field, value);
             }
+            Err(e @ (Error::Unsupported | Error::Rejected))
+                if self.data.legacy_curve_requires_custom() && matches!(field, Field::Band(_)) =>
+            {
+                return Err(e);
+            }
             Err(Error::Unsupported | Error::Rejected) => {
                 self.data.values.remove(&field);
             }
@@ -384,6 +389,21 @@ pub struct Session {
 }
 
 impl Session {
+    #[cfg(test)]
+    pub(crate) fn with_test_link(endpoint: Endpoint, link: Box<dyn Link>) -> Self {
+        Self {
+            active: Some(Connection {
+                link,
+                data: Snapshot {
+                    endpoint,
+                    revision: 0,
+                    values: HashMap::new(),
+                },
+            }),
+            ..Self::default()
+        }
+    }
+
     pub fn state(&self) -> State {
         State {
             active: self.active.as_ref().map(|c| c.data.clone()),

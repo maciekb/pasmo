@@ -239,4 +239,6 @@ Development code also includes the GAIA V1.2 Classic frame and status handling, 
 
 K17 Serial regression checks use a scripted port and clock with the session and serial worker. They cover stale acknowledgements in both input queues, split preset replies, the two-second boundary, preparation and transmission failures, write counts and disconnect. Desktop tests check save status in both languages. These checks do not establish driver behavior, real reply timing or persistence after power loss.
 
+For BTR13/15/7 Classic, simulated streams cover fragmented replies, an extra band reply during a preset check, preset changes and lost write confirmation. The six- and seven-byte layouts come from protocol tests, not independent hardware captures. Verify both the layout and reply order separately on each model before claiming hardware compatibility.
+
 If BTR7 becomes a first-release requirement, move RFCOMM validation ahead of stage 2. Changing GUI libraries cannot add Bluetooth Classic support to `btleplug`.
