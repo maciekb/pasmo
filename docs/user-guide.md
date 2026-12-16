@@ -94,7 +94,7 @@ The graph's screen reader summary gives the frequency and gain ranges, identifie
 
 The available controls depend on the route and firmware. A K17 LAN edit sends all 31 bands of the active preset, even when only one band changed. Avoid simultaneous edits from another controller.
 
-On K17 Serial, choose **Save to device** in **Device** after editing a user preset (slot 7–16). Keep the preset selected. pasmo discards queued replies before saving. **Saved to device** means an acknowledgement arrived in time, not that the settings will survive a power cycle. A delayed reply still in transit can look identical. If confirmation is lost, reconnect and inspect the preset without repeating the save. **Disconnect** sends the disconnect command on a healthy connection.
+On K17 Serial, choose **Save to device** in **Device** after editing a user preset (**User 1**–**User 10**, serial slot IDs 7–16). Keep the preset selected. pasmo discards queued replies before saving. **Saved to device** means an acknowledgement arrived in time, not that the settings will survive a power cycle. A delayed reply still in transit can look identical. If confirmation is lost, reconnect and inspect the preset without repeating the save. **Disconnect** sends the disconnect command on a healthy connection.
 
 ### If a write fails
 

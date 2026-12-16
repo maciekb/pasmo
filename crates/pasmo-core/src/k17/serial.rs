@@ -349,6 +349,7 @@ impl<P: Port> Worker<P> {
         self.bank = None;
         let p = self.request(&packet(0xa0, 0, 2, &[]), 0, Some(2), Duration::from_secs(3))?;
         if p.len() != 2 || le(&p) > 0x11 {
+            self.failed = true;
             return Err(Error::InvalidReply);
         }
         Ok(le(&p))

@@ -15,6 +15,9 @@ enum ReplyMode {
     Lost,
     Partial,
     ClearFailure,
+    LatePreset,
+    BadChecksum,
+    BadSlot,
     Changed,
 }
 
@@ -80,7 +83,14 @@ impl Write for Script {
             };
             let checksum =
                 [0x5f, 0x5c, 0x5d, 0x52, 0x53, 0x50, 0x51, 0x56, 0x57, 0x54][usize::from(slot - 7)];
-            let preset = [0xfc, 0xfa, 6, 0, 0xa0, 0, 2, slot, 0, checksum];
+            let mut preset = [0xfc, 0xfa, 6, 0, 0xa0, 0, 2, slot, 0, checksum];
+            if last {
+                match self.reply {
+                    ReplyMode::BadChecksum => preset[9] ^= 1,
+                    ReplyMode::BadSlot => preset[7..].copy_from_slice(&[18, 0, 0x4a]),
+                    _ => {}
+                }
+            }
             if self.split > 0 {
                 self.input.push_back(preset[..self.split].to_vec());
             }
@@ -109,6 +119,9 @@ impl Write for Script {
 impl Read for Script {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if let Some(chunk) = self.input.pop_front() {
+            if self.events.len() == 2 && matches!(self.reply, ReplyMode::LatePreset) {
+                self.now += Duration::from_secs(3);
+            }
             out[..chunk.len()].copy_from_slice(&chunk);
             return Ok(chunk.len());
         }
@@ -156,7 +169,10 @@ async fn exercise(
     let mut session = Session::k17_fixture(slot.into(), Box::new(Serial { tx }), blocked);
     let result = session.execute(Action::Save { revision }).await;
     let state = session.state();
-    let retired = matches!(expected, Err(Error::UnknownOutcome | Error::Disconnected));
+    let retired = matches!(
+        expected,
+        Err(Error::UnknownOutcome | Error::Disconnected | Error::Timeout | Error::InvalidReply)
+    );
     let retry = if retired && state.blocked {
         Some(session.execute(Action::Save { revision }).await)
     } else {
@@ -291,4 +307,23 @@ async fn k17_save_guards() {
         vec![Event::Write(QUERY.to_vec()), Event::Write(QUERY.to_vec())],
     )
     .await;
+}
+
+// A failed final preset query is not an unconfirmed save: nothing was sent.
+#[tokio::test]
+async fn k17_save_preflight() {
+    for (mode, expected) in [
+        (ReplyMode::LatePreset, Error::Timeout),
+        (ReplyMode::BadChecksum, Error::InvalidReply),
+        (ReplyMode::BadSlot, Error::InvalidReply),
+    ] {
+        exercise(
+            Script::new(mode),
+            7,
+            false,
+            Err(expected),
+            vec![Event::Write(QUERY.to_vec()), Event::Write(QUERY.to_vec())],
+        )
+        .await;
+    }
 }
