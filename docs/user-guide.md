@@ -62,6 +62,8 @@ These are the routes implemented in the app. For results on specific hardware, s
 
 For a scan, choose **Connect** next to the correct result. Matching names do not prove that two results are the same device. **Device** becomes available after a successful read. Check the connection, preset and any reported firmware before editing. **Refresh** reads settings again and may discard a draft. **Disconnect** returns to offline editing.
 
+Reading a BTR13, BTR15 or BTR7 curve over Bluetooth Classic takes up to ten extra preset checks. Leave the preset unchanged until the read finishes. If pasmo detects an extra band reply, it disconnects instead of using a partial curve. Reconnect and check the settings before editing. If confirmation was lost, do not repeat the write.
+
 On macOS, the first Bluetooth LE scan may time out while the permission prompt is open. If you grant access, select **Bluetooth LE** again to start a new scan. You do not need to restart pasmo.
 
 On BTR17 you can connect by USB or Bluetooth LE alone. To use both, connect one way, scan the other way and choose **Same unit · link for this session** only if you know both results belong to the same physical unit. Use **Switch connection** to change the active route or **Unlink** to drop the second one. If the presets disagree, editing stops. Linking does not persist after disconnect.

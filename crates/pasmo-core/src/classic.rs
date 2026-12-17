@@ -63,6 +63,7 @@ pub(crate) async fn open(endpoint: &Endpoint) -> Result<Box<dyn Link>, Error> {
         io,
         model: endpoint.model,
         poisoned: false,
+        bank_preset: None,
     }))
 }
 
@@ -70,6 +71,8 @@ struct ClassicLink {
     io: Box<dyn Io>,
     model: Model,
     poisoned: bool,
+    // Only an explicit session preset read may retarget the bank.
+    bank_preset: Option<i32>,
 }
 
 impl ClassicLink {
@@ -196,6 +199,9 @@ impl ClassicLink {
         let Value::Number(preset) = self.legacy(Field::Preset, None, None).await? else {
             return Err(Error::InvalidReply);
         };
+        if self.bank_preset.is_some_and(|expected| expected != preset) {
+            return Err(Error::Stale);
+        }
         custom_slot(self.model, preset).ok_or(Error::Unsupported)
     }
 }
@@ -294,7 +300,13 @@ fn legacy_response(
     if frame.len() < 10 || frame[1] != 1 || frame[4..7] != [0x00, 0x0a, 0x84] {
         return Ok(None);
     }
-    if u16::from_be_bytes([frame[7], frame[9]]) != command {
+    let received = u16::from_be_bytes([frame[7], frame[9]]);
+    // A band reply has no address. A second one before the preset barrier
+    // makes the provisional reply ambiguous, even if both values are equal.
+    if command == 0x0304 && received == 0x0302 {
+        return Err(Error::InvalidReply);
+    }
+    if received != command {
         return Ok(None);
     }
     if frame[8] != 0 {
@@ -324,20 +336,15 @@ fn legacy_response(
 }
 
 fn legacy_band(data: &[u8]) -> Result<Band, Error> {
-    let (record, shape) = if data.len() >= 7 {
-        (
-            &data[..7],
-            Shape::from_code(data[6]).ok_or(Error::InvalidReply)?,
-        )
-    } else if data.len() >= 6 {
-        (&data[..6], Shape::Peak)
-    } else {
-        return Err(Error::InvalidReply);
+    let shape = match data.len() {
+        6 => Shape::Peak,
+        7 => Shape::from_code(data[6]).ok_or(Error::InvalidReply)?,
+        _ => return Err(Error::InvalidReply),
     };
     Ok(Band {
-        gain: i16::from_be_bytes([record[0], record[1]]),
-        hz: u32::from(u16::from_be_bytes([record[2], record[3]])),
-        q: u16::from_be_bytes([record[4], record[5]]),
+        gain: i16::from_be_bytes([data[0], data[1]]),
+        hz: u32::from(u16::from_be_bytes([data[2], data[3]])),
+        q: u16::from_be_bytes([data[4], data[5]]),
         shape,
     })
 }
@@ -353,7 +360,14 @@ impl Link for ClassicLink {
         } else {
             None
         };
-        self.legacy(field, None, slot).await
+        let value = self.legacy(field, None, slot).await?;
+        if let (Field::Preset, Value::Number(preset)) = (field, value) {
+            self.bank_preset = Some(preset);
+        }
+        if matches!(field, Field::Band(_)) && Some(self.legacy_slot().await?) != slot {
+            return Err(Error::Stale);
+        }
+        Ok(value)
     }
 
     async fn write(
@@ -536,6 +550,7 @@ mod tests {
             io: Box::new(client),
             model: Model::Btr13,
             poisoned: false,
+            bank_preset: None,
         };
         let device_task = tokio::spawn(async move {
             let mut request = [0; 9];
@@ -558,6 +573,7 @@ mod tests {
             io: Box::new(client),
             model: Model::Btr13,
             poisoned: false,
+            bank_preset: None,
         };
         let band = Band {
             hz: 1000,
@@ -586,12 +602,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_band_read_probes_slot_before_addressing() {
+    async fn legacy_band_read_checks_slot_before_and_after_addressing() {
         let (client, mut device) = tokio::io::duplex(128);
         let mut link = ClassicLink {
             io: Box::new(client),
             model: Model::Btr15,
             poisoned: false,
+            bank_preset: None,
         };
         let device_task = tokio::spawn(async move {
             let mut preset = [0; 9];
@@ -608,6 +625,12 @@ mod tests {
                 .write_all(&legacy_frame(0x0302, 0, &[0, 10, 3, 0xe8, 0, 100, 0]))
                 .await
                 .unwrap();
+            device.read_exact(&mut preset).await.unwrap();
+            assert_eq!(preset, [0xff, 1, 0, 1, 0x00, 0x0a, 0x04, 3, 4]);
+            device
+                .write_all(&legacy_frame(0x0304, 0, &[8]))
+                .await
+                .unwrap();
         });
         assert_eq!(
             link.read(Field::Band(2)).await,
@@ -618,6 +641,10 @@ mod tests {
                 shape: Shape::Peak
             }))
         );
+        drop(link);
         device_task.await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod band_tests;
