@@ -11,6 +11,7 @@ struct Trace {
     closed: usize,
     writes: usize,
     fault: Option<(u8, Fault)>,
+    queued: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -186,6 +187,16 @@ impl Reports for Port {
     }
     fn receive(&mut self, input: &mut [u8], millis: i32) -> Result<usize, Error> {
         if millis == 0 {
+            let mut t = self.bus.trace.lock().unwrap();
+            let sent = t.commands[self.index].len();
+            if let Some((after, remaining)) = &mut t.queued
+                && sent == *after
+                && *remaining > 0
+            {
+                *remaining -= 1;
+                input[..10].copy_from_slice(&[7, 0xbb, 0x0b, 0, 0, 0x16, 1, 160, 0, 0xee]);
+                return Ok(10);
+            }
             return Ok(0);
         }
         if std::mem::take(&mut self.late) {
@@ -550,7 +561,7 @@ async fn reopened_bank_settles_before_connect_and_pair() {
 #[tokio::test]
 async fn failed_peer_drops_before_or_after_ble_edits() {
     for replace in [false, true] {
-        for before in [false, true] {
+        for (before, overflow) in [(false, false), (true, false), (false, true), (true, true)] {
             let bus = Bus {
                 minor: 34,
                 ..Bus::default()
@@ -560,7 +571,17 @@ async fn failed_peer_drops_before_or_after_ble_edits() {
                 s.execute(Action::Pair(endpoint(Model::Btr17)))
                     .await
                     .unwrap();
-                if before {
+                let sent = bus.trace.lock().unwrap().commands[0].len();
+                let checks = if before {
+                    0
+                } else if replace {
+                    11
+                } else {
+                    1
+                };
+                if overflow {
+                    bus.trace.lock().unwrap().queued = Some((sent + checks, 65));
+                } else if before {
                     bus.fault(0x16, Fault::Lost);
                 } else {
                     bus.fault(11, Fault::Silent);
@@ -579,24 +600,18 @@ async fn failed_peer_drops_before_or_after_ble_edits() {
                 assert_eq!(s.execute(action).await, Err(Error::Conflict));
                 assert!(s.state().blocked);
                 assert!(s.state().paired.is_none());
-                assert_eq!(
-                    s.verified().len(),
-                    if before {
-                        0
-                    } else if replace {
-                        11
-                    } else {
-                        1
-                    }
-                );
+                assert_eq!(s.verified().len(), checks);
                 assert_eq!(s.execute(edit(&s, -2)).await, Err(Error::Conflict));
                 s.execute(Action::Refresh).await.unwrap();
                 assert!(!s.state().blocked);
                 assert_eq!(writes(), usize::from(!before));
                 let t = bus.trace.lock().unwrap();
                 assert_eq!((t.commands.len(), t.writes), (1, 0));
+                if overflow {
+                    assert_eq!(t.commands[0].len(), sent + checks);
+                }
                 eprintln!(
-                    "replace={replace}, before={before}, BLE writes={}",
+                    "replace={replace}, before={before}, overflow={overflow}, BLE writes={}",
                     writes()
                 );
             })
@@ -629,4 +644,36 @@ async fn reopening_checks_the_selected_collection_before_any_command() {
         })
         .await;
     }
+}
+
+// A saturated input queue is not evidence that the preset moved.
+#[tokio::test]
+async fn drain_limit_retires_reads_but_never_reports_an_unsent_write_as_unknown() {
+    let bus = Bus {
+        minor: 34,
+        ..Bus::default()
+    };
+    BUS.scope(bus.clone(), async {
+        let mut s = Session::default();
+        s.execute(Action::Connect(endpoint(Model::Btr17)))
+            .await
+            .unwrap();
+        let sent = bus.trace.lock().unwrap().commands[0].len();
+        bus.trace.lock().unwrap().queued = Some((sent, 64));
+        s.execute(Action::Probe).await.unwrap();
+        bus.trace.lock().unwrap().queued = Some((sent + 1, 65));
+        assert_eq!(s.execute(Action::Refresh).await, Err(Error::InvalidReply));
+        assert!(s.state().active.is_none());
+        assert_eq!(bus.trace.lock().unwrap().commands[0].len(), sent + 1);
+    })
+    .await;
+    let bus = Bus::default();
+    let mut device = bus.open(&endpoint(Model::Btr17)).unwrap();
+    bus.trace.lock().unwrap().queued = Some((0, 65));
+    assert_eq!(
+        device.transact(Field::Preamp, Some(Value::Number(-1))),
+        Err(Error::Stale)
+    );
+    assert!(bus.trace.lock().unwrap().commands[0].is_empty());
+    eprintln!("64 reports: probe sent; 65: no read or write sent, active USB removed");
 }

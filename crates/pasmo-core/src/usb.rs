@@ -555,8 +555,13 @@ impl<H: Reports> Device<H> {
                 break;
             }
             if count == 64 {
-                self.fenced = true;
-                return Err(Error::Stale);
+                // Stale on a read means preset motion. Only a write needs the
+                // distinction that nothing was sent before retiring this link.
+                return Err(if value.is_some() {
+                    Error::Stale
+                } else {
+                    Error::InvalidReply
+                });
             }
         }
         let packet = frame(
