@@ -68,6 +68,8 @@ On macOS, the first Bluetooth LE scan may time out while the permission prompt i
 
 On BTR17 you can connect by USB or Bluetooth LE alone. To use both, connect one way, scan the other way and choose **Same unit · link for this session** only if you know both results belong to the same physical unit. Use **Switch connection** to change the active route or **Unlink** to drop the second one. If the presets disagree, editing stops. Linking does not persist after disconnect.
 
+When you connect or link BTR17 over USB, a missing firmware reply can delay connection. After 1.8 seconds pasmo can open the selected USB device once more and read all settings again. It then uses the USB descriptor version, if available, until you disconnect. With an unknown version or XMOS below 1.34, band gain starts at −12 dB instead of −24 dB. The preamp stays within ±12 dB. A timeout during later use ends the USB connection instead.
+
 When both connections are linked, apply a change **once** on the active connection. Wait for **Verified by readback**. To check the result through the other connection, choose **Switch connection** and compare the preset and values. Do not apply the same change again.
 
 If the active connection drops while the other one is still linked, pasmo selects the remaining connection and locks editing. Choose **Refresh** and check the preset and curve before editing. For example, if BLE drops while USB stays connected, check that **Device** shows USB HID before refreshing.

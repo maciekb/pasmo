@@ -235,7 +235,9 @@ These features have implementations in the development build. Their acceptance t
 | 0.4: profiles | Local library, Equalizer APO text and FiiO XML exchange, differences, optional AutoEq and FiiO catalogs. | Import and preview work offline without writes. Interrupted replacement reports verified fields and requires a fresh read. |
 | Additional models | BTR13/15 HID, EH11 BLE, K17 serial and LAN, and a separate Classic adapter for BTR7/13/15/17. | Test each model and route independently. Verify full 31-band K17 LAN uploads and RFCOMM on each OS before claiming BTR7 support. |
 
-Development code also includes the GAIA V1.2 Classic frame and status handling, BTR13 filter types 0–6, EH11 configuration versions 1.0–1.3 with a cached handshake firmware value, BTR17 HID firmware command `0x0B` with descriptor fallback, and K17 Serial **Save to device** plus disconnect. Unit tests cover these paths; they remain unverified on hardware.
+Development code also includes the GAIA V1.2 Classic frame and status handling, BTR13 filter types 0–6, EH11 configuration versions 1.0–1.3 with a cached handshake firmware value, BTR17 HID firmware command `0x0B` with [one fresh USB open on an initial firmware timeout](architecture.md#device-specific-constraints), and K17 Serial **Save to device** plus disconnect. Unit tests cover these paths; they remain unverified on hardware.
+
+The [USB session fixtures](../crates/pasmo-core/src/usb/recovery.rs) simulate a missing version and a late 1.34 reply. On hardware, separately check connecting and linking with no firmware reply, the reported descriptor or unknown version after refresh, and loss of the active USB route. Do not infer firmware cutoffs or driver timing from these simulations.
 
 K17 Serial regression checks use a scripted port and clock with the session and serial worker. They cover stale acknowledgements in both input queues, split preset replies, the two-second boundary, preparation and transmission failures, write counts and disconnect. Desktop tests check save status in both languages. These checks do not establish driver behavior, real reply timing or persistence after power loss.
 

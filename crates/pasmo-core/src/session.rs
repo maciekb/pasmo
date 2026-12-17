@@ -155,10 +155,25 @@ impl Connection {
                 values: HashMap::new(),
             },
         };
-        if let Err(e) = connection.refresh().await {
+        let mut result = connection.read_bank(None).await;
+        let endpoint = &connection.data.endpoint;
+        if result == Err(Error::Timeout)
+            && endpoint.route == Route::Usb
+            && endpoint.model == Model::Btr17
+            && connection.link.retire_firmware_timeout().await
+        {
+            // Keep only the slot for the DSP settling check across handles.
+            let previous = connection.data.number(Field::Preset);
+            connection.data.values.clear();
+            connection.link =
+                crate::usb::open(endpoint, crate::usb::VersionSource::Descriptor).await?;
+            result = connection.read_bank(previous).await;
+        }
+        if let Err(e) = result {
             connection.link.close().await;
             return Err(e);
         }
+        connection.bump();
         Ok(connection)
     }
 
@@ -388,6 +403,17 @@ pub struct Session {
     verified: Vec<Field>,
 }
 
+fn loses_route(error: Error) -> bool {
+    matches!(
+        error,
+        Error::Timeout
+            | Error::EqUnavailable
+            | Error::InvalidReply
+            | Error::Disconnected
+            | Error::UnknownOutcome
+    )
+}
+
 impl Session {
     #[cfg(test)]
     pub(crate) fn with_test_link(endpoint: Endpoint, link: Box<dyn Link>) -> Self {
@@ -513,14 +539,7 @@ impl Session {
             _ => self.run(command).await,
         };
         if let Err(error) = result {
-            if matches!(
-                error,
-                Error::Timeout
-                    | Error::EqUnavailable
-                    | Error::InvalidReply
-                    | Error::Disconnected
-                    | Error::UnknownOutcome
-            ) {
+            if loses_route(error) {
                 if let Some(mut active) = self.active.take() {
                     active.link.close().await;
                 }
@@ -586,6 +605,19 @@ impl Session {
         Ok(())
     }
 
+    async fn peer_conflict(&mut self, error: Error) -> Error {
+        // A changed preset is recoverable on the same link, a fenced USB handle is not.
+        if loses_route(error)
+            && self
+                .paired
+                .as_ref()
+                .is_some_and(|p| p.data.endpoint.route == Route::Usb)
+        {
+            self.unlink().await;
+        }
+        Error::Conflict
+    }
+
     async fn run(&mut self, command: Command) -> Result<(), Error> {
         let active = self.active.as_mut().ok_or(Error::Disconnected)?;
         let (revision, changes) = match command {
@@ -640,22 +672,24 @@ impl Session {
         }
         for (field, value) in changes {
             if let Some(peer) = &mut self.paired
-                && peer.check_preset().await.is_err()
+                && let Err(error) = peer.check_preset().await
             {
-                return Err(Error::Conflict);
+                return Err(self.peer_conflict(error).await);
             }
             active.change(field, value).await?;
             self.verified.push(field);
         }
-        if let Some(peer) = &mut self.paired
-            && (peer.refresh().await.is_err()
-                || peer.data.value(Field::Preset) != active.data.value(Field::Preset))
-        {
-            return Err(Error::Conflict);
+        if let Some(peer) = &mut self.paired {
+            if let Err(error) = peer.refresh().await {
+                return Err(self.peer_conflict(error).await);
+            }
+            if peer.data.value(Field::Preset) != active.data.value(Field::Preset) {
+                return Err(Error::Conflict);
+            }
         }
         Ok(())
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
