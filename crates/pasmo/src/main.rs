@@ -509,9 +509,7 @@ impl Desktop {
                 }
                 this.state = state;
                 this.message = match result {
-                    Ok(()) if save => {
-                        Some(Message::Text("Saved to device", "Zapisano w urządzeniu"))
-                    }
+                    outcome if save => Some(Message::save_result(outcome)),
                     Ok(()) if write => Some(Message::Text(
                         "Verified by readback",
                         "Potwierdzono ponownym odczytem",

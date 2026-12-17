@@ -237,4 +237,6 @@ These features have implementations in the development build. Their acceptance t
 
 Development code also includes the GAIA V1.2 Classic frame and status handling, BTR13 filter types 0–6, EH11 configuration versions 1.0–1.3 with a cached handshake firmware value, BTR17 HID firmware command `0x0B` with descriptor fallback, and K17 Serial **Save to device** plus disconnect. Unit tests cover these paths; they remain unverified on hardware.
 
+K17 Serial regression checks use a scripted port and clock with the session and serial worker. They cover stale acknowledgements in both input queues, split preset replies, the two-second boundary, preparation and transmission failures, write counts and disconnect. Desktop tests check save status in both languages. These checks do not establish driver behavior, real reply timing or persistence after power loss.
+
 If BTR7 becomes a first-release requirement, move RFCOMM validation ahead of stage 2. Changing GUI libraries cannot add Bluetooth Classic support to `btleplug`.

@@ -197,6 +197,8 @@ trait Link: Send {
     /// checked target, never a new slot discovered during the transaction.
     async fn write(&mut self, field: Field, value: Value, preset: Option<i32>)
     -> Result<(), Error>;
+    /// Preserve preparation errors. Once transmission is possible, a missing
+    /// confirmation must return UnknownOutcome, even if the worker exits.
     async fn save(&mut self, _preset: i32) -> Result<(), Error> {
         Err(Error::Unsupported)
     }

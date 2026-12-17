@@ -162,21 +162,28 @@ fn k17_session(preset: i32, unit: &Unit) -> Session {
         .unwrap()
         .values
         .insert(Field::Preset, Value::Number(preset));
-    Session {
-        active: Some(Connection {
-            link: Box::new(unit.clone()),
-            data: Snapshot {
-                endpoint: Endpoint {
-                    id: "serial".into(),
-                    name: "K17".into(),
-                    model: Model::K17,
-                    route: Route::Serial,
+    Session::k17_fixture(preset, Box::new(unit.clone()), false)
+}
+
+impl Session {
+    pub(crate) fn k17_fixture(preset: i32, link: Box<dyn Link>, blocked: bool) -> Self {
+        Session {
+            active: Some(Connection {
+                link,
+                data: Snapshot {
+                    endpoint: Endpoint {
+                        id: "serial".into(),
+                        name: "K17".into(),
+                        model: Model::K17,
+                        route: Route::Serial,
+                    },
+                    revision: 7,
+                    values: HashMap::from([(Field::Preset, Value::Number(preset))]),
                 },
-                revision: 7,
-                values: HashMap::from([(Field::Preset, Value::Number(preset))]),
-            },
-        }),
-        ..Session::default()
+            }),
+            blocked,
+            ..Session::default()
+        }
     }
 }
 
@@ -220,14 +227,17 @@ async fn k17_save_requires_current_revision_editable_slot_and_live_preset() {
     );
     assert!(unit.0.lock().unwrap().saves.is_empty());
 
-    let unit = Unit::default();
-    let mut session = k17_session(8, &unit);
-    unit.0.lock().unwrap().save_error = Some(Error::Timeout);
-    assert_eq!(
-        session.execute(Command::Save { revision: 7 }).await,
-        Err(Error::UnknownOutcome)
-    );
-    assert!(session.state().blocked);
+    for error in [Error::Timeout, Error::UnknownOutcome] {
+        let unit = Unit::default();
+        let mut session = k17_session(8, &unit);
+        unit.0.lock().unwrap().save_error = Some(error);
+        assert_eq!(
+            session.execute(Command::Save { revision: 7 }).await,
+            Err(error)
+        );
+        assert!(session.state().blocked);
+        assert!(session.state().active.is_none());
+    }
 }
 
 #[tokio::test]

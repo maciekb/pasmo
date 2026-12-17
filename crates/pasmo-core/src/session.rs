@@ -585,17 +585,8 @@ impl Session {
                     return Err(Error::Denied);
                 }
                 active.check_preset().await?;
-                match active.link.save(preset).await {
-                    Ok(()) => return Ok(()),
-                    Err(
-                        error @ (Error::Rejected
-                        | Error::InvalidValue
-                        | Error::Denied
-                        | Error::Unsupported
-                        | Error::Stale),
-                    ) => return Err(error),
-                    Err(_) => return Err(Error::UnknownOutcome),
-                }
+                // Only the transport knows whether a save byte could have been sent.
+                return active.link.save(preset).await;
             }
             Command::Set {
                 revision,

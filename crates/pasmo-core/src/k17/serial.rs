@@ -72,39 +72,7 @@ pub(super) async fn open(endpoint: &Endpoint) -> Result<Box<dyn Link>, Error> {
         if started.send(Ok(())).is_err() {
             return;
         }
-        loop {
-            match rx.recv_timeout(HEARTBEAT) {
-                Ok(Command::Read(f, reply)) => {
-                    let _ = reply.send(serial.read(f));
-                }
-                Ok(Command::Write(f, v, preset, reply)) => {
-                    let _ = reply.send(serial.write(f, v, preset).map(|_| v));
-                }
-                Ok(Command::Save(preset, reply)) => {
-                    let result = serial.save(preset);
-                    let _ = reply.send(result.map(|()| Value::Number(preset)));
-                }
-                Ok(Command::Close(done)) => {
-                    let _ = serial.disconnect();
-                    if let Some(done) = done {
-                        let _ = done.send(());
-                    }
-                    break;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    let _ = serial.disconnect();
-                    break;
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if serial.ack(&packet(0xa7, 0, 0x30, &[0x66, 0])).is_err() {
-                        break;
-                    }
-                }
-            }
-            if serial.failed {
-                break;
-            }
-        }
+        serial.run(rx);
     });
     ready.await.map_err(|_| Error::Unavailable)??;
     Ok(Box::new(Serial { tx }))
@@ -136,7 +104,8 @@ impl Link for Serial {
         self.tx
             .send(Command::Save(preset, tx))
             .map_err(|_| Error::Disconnected)?;
-        rx.await.map_err(|_| Error::Disconnected)??;
+        // Once queued, losing the worker cannot rule out transmission.
+        rx.await.map_err(|_| Error::UnknownOutcome)??;
         Ok(())
     }
     async fn close(&mut self) {
@@ -229,8 +198,21 @@ fn encode_band(band: Band) -> Result<[u8; 10], Error> {
     }
     Ok(out)
 }
-struct Worker {
-    port: Box<dyn serialport::SerialPort>,
+trait Port: Read + Write {
+    fn clear(&mut self, buffer: serialport::ClearBuffer) -> serialport::Result<()>;
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+impl Port for Box<dyn serialport::SerialPort> {
+    fn clear(&mut self, buffer: serialport::ClearBuffer) -> serialport::Result<()> {
+        self.as_ref().clear(buffer)
+    }
+}
+
+struct Worker<P> {
+    port: P,
     buffer: Vec<u8>,
     bank: Option<Vec<u8>>,
     failed: bool,
@@ -239,7 +221,42 @@ enum Frame {
     Ack,
     Data(Vec<u8>),
 }
-impl Worker {
+impl<P: Port> Worker<P> {
+    fn run(&mut self, rx: mpsc::Receiver<Command>) {
+        loop {
+            match rx.recv_timeout(HEARTBEAT) {
+                Ok(Command::Read(f, reply)) => {
+                    let _ = reply.send(self.read(f));
+                }
+                Ok(Command::Write(f, v, preset, reply)) => {
+                    let _ = reply.send(self.write(f, v, preset).map(|_| v));
+                }
+                Ok(Command::Save(preset, reply)) => {
+                    let result = self.save(preset);
+                    let _ = reply.send(result.map(|()| Value::Number(preset)));
+                }
+                Ok(Command::Close(done)) => {
+                    let _ = self.disconnect();
+                    if let Some(done) = done {
+                        let _ = done.send(());
+                    }
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = self.disconnect();
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if self.ack(&packet(0xa7, 0, 0x30, &[0x66, 0])).is_err() {
+                        break;
+                    }
+                }
+            }
+            if self.failed {
+                break;
+            }
+        }
+    }
     fn send(&mut self, frame: &[u8]) -> Result<(), Error> {
         if self.failed {
             return Err(Error::Disconnected);
@@ -251,6 +268,11 @@ impl Worker {
     }
     fn frame(&mut self, deadline: Instant) -> Result<Frame, Error> {
         loop {
+            // A blocking read started before the deadline can finish after it.
+            if self.port.now() >= deadline {
+                self.failed = true;
+                return Err(Error::Timeout);
+            }
             if let Some(first) = self.buffer.first().copied() {
                 if first == 0xbb {
                     self.buffer.remove(0);
@@ -284,10 +306,6 @@ impl Worker {
                     }
                 }
             }
-            if Instant::now() >= deadline {
-                self.failed = true;
-                return Err(Error::Timeout);
-            }
             let mut chunk = [0; 512];
             match self.port.read(&mut chunk) {
                 Ok(0) => {}
@@ -302,7 +320,7 @@ impl Worker {
     }
     fn ack(&mut self, frame: &[u8]) -> Result<(), Error> {
         self.send(frame)?;
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = self.port.now() + Duration::from_secs(2);
         loop {
             if matches!(self.frame(deadline)?, Frame::Ack) {
                 return Ok(());
@@ -317,7 +335,7 @@ impl Worker {
         duration: Duration,
     ) -> Result<Vec<u8>, Error> {
         self.send(request)?;
-        let deadline = Instant::now() + duration;
+        let deadline = self.port.now() + duration;
         loop {
             if let Frame::Data(frame) = self.frame(deadline)?
                 && frame[5] == module
@@ -331,6 +349,7 @@ impl Worker {
         self.bank = None;
         let p = self.request(&packet(0xa0, 0, 2, &[]), 0, Some(2), Duration::from_secs(3))?;
         if p.len() != 2 || le(&p) > 0x11 {
+            self.failed = true;
             return Err(Error::InvalidReply);
         }
         Ok(le(&p))
@@ -400,11 +419,16 @@ impl Worker {
         if live != preset {
             return Err(Error::Stale);
         }
-        match self.ack(&packet) {
-            Ok(()) => Ok(()),
-            Err(Error::Rejected) => Err(Error::Rejected),
-            Err(_) => Err(Error::UnknownOutcome),
-        }
+        // BB has no request ID. Discard both sources of already received
+        // bytes, without disturbing output or claiming to catch bytes in flight.
+        self.buffer.clear();
+        self.port
+            .clear(serialport::ClearBuffer::Input)
+            .map_err(|_| {
+                self.failed = true;
+                Error::Disconnected
+            })?;
+        self.ack(&packet).map_err(|_| Error::UnknownOutcome)
     }
     fn disconnect(&mut self) -> Result<(), Error> {
         if self.failed {
@@ -470,3 +494,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod save_tests;
