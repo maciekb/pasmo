@@ -538,7 +538,7 @@ async fn peer_motion_during_refresh_does_not_unlink_or_require_a_manual_switch()
     assert_eq!(state.active.unwrap().number(Field::Preset), Some(160));
 }
 
-pub(crate) async fn ble_with_write_count() -> (Session, impl Fn() -> usize) {
-    let (session, unit) = setup(Route::Ble, 160).await;
+pub(crate) async fn ble_with_write_count(preset: i32) -> (Session, impl Fn() -> usize) {
+    let (session, unit) = setup(Route::Ble, preset).await;
     (session, move || unit.0.lock().unwrap().writes.len())
 }

@@ -28,8 +28,10 @@ pub(super) struct Bus {
     bcd: u16,
     real_clock: bool,
     reject_open: bool,
+    wrong_endpoint: Option<(Model, u8, u8)>,
     lose_readback: bool,
     fail_second_bank: bool,
+    change_bank: bool,
     minor: u8,
 }
 
@@ -43,6 +45,7 @@ pub(super) struct Port {
     preamp: [u8; 2],
     late: bool,
     preset: u8,
+    changed: Option<Instant>,
 }
 
 impl Drop for Port {
@@ -70,6 +73,16 @@ impl Bus {
         if index == 1 && self.fail_second_bank {
             trace.fault = Some((0x17, Fault::Silent));
         }
+        let (model, path, report) =
+            self.wrong_endpoint
+                .filter(|_| index > 0)
+                .unwrap_or((endpoint.model, 1, 7));
+        let path = CString::new([path]).unwrap();
+        let (input_size, output_size) = checked_reports(endpoint, Some(model), &path, || {
+            Ok(report_sizes(&[
+                0xa1, 1, 0x85, report, 0x75, 8, 0x95, 64, 0x81, 2, 0x91, 2, 0xc0,
+            ]))
+        })?;
         trace.commands.push(Vec::new());
         let preset = if endpoint.model == Model::Btr17 {
             160
@@ -87,13 +100,18 @@ impl Bus {
                 gain: [0; 2],
                 preamp: [0; 2],
                 late: index > 0,
-                preset,
+                preset: if index > 0 && self.change_bank {
+                    161
+                } else {
+                    preset
+                },
+                changed: None,
             },
             model: endpoint.model,
             firmware: descriptor_version(endpoint.model, 0x2972, 0x0088, release),
             source: VersionSource::Hid,
-            input_size: 64,
-            output_size: 64,
+            input_size,
+            output_size,
             sequence: 0,
             fenced: false,
         })
@@ -132,6 +150,12 @@ impl Reports for Port {
             return Ok(output.len());
         }
         assert_eq!(&output[1..3], &[0xbb, 0x0b]);
+        if self.preset == 161 {
+            let changed = self.changed.get_or_insert_with(Instant::now);
+            if changed.elapsed() >= Duration::from_millis(500) {
+                self.gain = (-1i16).to_be_bytes();
+            }
+        }
         let mut payload = match cmd {
             0x16 => vec![self.preset],
             0x1a => vec![1],
@@ -429,7 +453,7 @@ async fn linked_loss_locks_ble() {
             bus.fault(11, Fault::Silent);
         }
         BUS.scope(bus.clone(), async {
-            let (mut s, ble_writes) = ble_with_write_count().await;
+            let (mut s, ble_writes) = ble_with_write_count(160).await;
             s.execute(Action::Pair(endpoint(Model::Btr17)))
                 .await
                 .unwrap();
@@ -485,5 +509,124 @@ fn terminal_reply_errors_fence_every_follow_up() {
             assert_eq!(device.transact(field, value), Err(Error::Stale));
         }
         assert_eq!(bus.trace.lock().unwrap().commands, [vec![11]]);
+    }
+}
+
+// The device can announce the new slot before the DSP has switched banks.
+#[tokio::test]
+async fn reopened_bank_settles_before_connect_and_pair() {
+    for pair in [false, true] {
+        let bus = Bus {
+            change_bank: true,
+            ..Bus::default()
+        };
+        bus.fault(11, Fault::Silent);
+        BUS.scope(bus, async {
+            let usb = endpoint(Model::Btr17);
+            let data = if pair {
+                let (mut s, _) = ble_with_write_count(161).await;
+                s.execute(Action::Pair(usb)).await.unwrap();
+                s.state().paired.unwrap()
+            } else {
+                let mut s = Session::default();
+                s.execute(Action::Connect(usb)).await.unwrap();
+                s.state().active.unwrap()
+            };
+            assert_eq!(data.number(Field::Preset), Some(161));
+            assert!(
+                data.profile()
+                    .unwrap()
+                    .bands
+                    .iter()
+                    .all(|band| band.gain == -1)
+            );
+            eprintln!("pair={pair}: 160 to 161 across open; all ten gains from the settled bank");
+        })
+        .await;
+    }
+}
+
+// A failed USB peer must not make the user repeat a confirmed BLE edit.
+#[tokio::test]
+async fn failed_peer_drops_before_or_after_ble_edits() {
+    for replace in [false, true] {
+        for before in [false, true] {
+            let bus = Bus {
+                minor: 34,
+                ..Bus::default()
+            };
+            BUS.scope(bus.clone(), async {
+                let (mut s, writes) = ble_with_write_count(160).await;
+                s.execute(Action::Pair(endpoint(Model::Btr17)))
+                    .await
+                    .unwrap();
+                if before {
+                    bus.fault(0x16, Fault::Lost);
+                } else {
+                    bus.fault(11, Fault::Silent);
+                }
+                let data = s.state().active.unwrap();
+                let action = if replace {
+                    let mut profile = data.profile().unwrap();
+                    profile.bands[0].gain = -1;
+                    Action::Replace {
+                        revision: data.revision,
+                        profile,
+                    }
+                } else {
+                    edit(&s, -1)
+                };
+                assert_eq!(s.execute(action).await, Err(Error::Conflict));
+                assert!(s.state().blocked);
+                assert!(s.state().paired.is_none());
+                assert_eq!(
+                    s.verified().len(),
+                    if before {
+                        0
+                    } else if replace {
+                        11
+                    } else {
+                        1
+                    }
+                );
+                assert_eq!(s.execute(edit(&s, -2)).await, Err(Error::Conflict));
+                s.execute(Action::Refresh).await.unwrap();
+                assert!(!s.state().blocked);
+                assert_eq!(writes(), usize::from(!before));
+                let t = bus.trace.lock().unwrap();
+                assert_eq!((t.commands.len(), t.writes), (1, 0));
+                eprintln!(
+                    "replace={replace}, before={before}, BLE writes={}",
+                    writes()
+                );
+            })
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn reopening_checks_the_selected_collection_before_any_command() {
+    for (model, path, report, error) in [
+        (Model::Btr15, 1, 7, Error::Disconnected),
+        (Model::Btr17, 2, 7, Error::Disconnected),
+        (Model::Btr17, 1, 6, Error::Unsupported),
+    ] {
+        let bus = Bus {
+            wrong_endpoint: Some((model, path, report)),
+            ..Bus::default()
+        };
+        bus.fault(11, Fault::Silent);
+        BUS.scope(bus.clone(), async {
+            let mut s = Session::default();
+            assert_eq!(
+                s.execute(Action::Connect(endpoint(Model::Btr17))).await,
+                Err(error)
+            );
+            assert!(s.state().active.is_none());
+            assert_eq!(bus.trace.lock().unwrap().commands, [vec![22, 26, 11]]);
+            eprintln!("reopen {model:?}, path={path}, report={report}: {error:?}");
+        })
+        .await;
     }
 }

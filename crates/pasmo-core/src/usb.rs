@@ -163,6 +163,15 @@ fn access_error(error: hidapi::HidError) -> Error {
     }
 }
 
+async fn within_operation<F: Future>(operation: F) -> Result<F::Output, Error> {
+    let deadline = tokio::time::Instant::now() + OPERATION_TIMEOUT;
+    // Tokio polls the operation first when both it and the timer are ready.
+    match tokio::time::timeout_at(deadline, operation).await {
+        Ok(result) if tokio::time::Instant::now() < deadline => Ok(result),
+        _ => Err(Error::Timeout),
+    }
+}
+
 async fn with_hid_manager<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
@@ -202,9 +211,8 @@ async fn with_hid_manager<T: Send + 'static>(
     #[cfg(not(target_os = "macos"))]
     let result = tokio::task::spawn_blocking(work);
 
-    tokio::time::timeout(OPERATION_TIMEOUT, result)
-        .await
-        .map_err(|_| Error::Timeout)?
+    within_operation(result)
+        .await?
         .map_err(|_| Error::Unavailable)?
 }
 
@@ -311,6 +319,18 @@ fn descriptor_version(model: Model, vendor: u16, product: u16, release: u16) -> 
     }
 }
 
+fn checked_reports(
+    endpoint: &Endpoint,
+    actual_model: Option<Model>,
+    actual_path: &std::ffi::CStr,
+    sizes: impl FnOnce() -> Result<Option<(usize, usize)>, Error>,
+) -> Result<(usize, usize), Error> {
+    if actual_model != Some(endpoint.model) || encode_path(actual_path.to_bytes()) != endpoint.id {
+        return Err(Error::Disconnected);
+    }
+    sizes()?.ok_or(Error::Unsupported)
+}
+
 fn open_blocking(endpoint: &Endpoint) -> Result<Device, Error> {
     if endpoint.route != Route::Usb {
         return Err(Error::Unsupported);
@@ -326,10 +346,10 @@ fn open_blocking(endpoint: &Endpoint) -> Result<Device, Error> {
     }
     let handle = api.open_path(&path).map_err(access_error)?;
     let current = handle.get_device_info().map_err(access_error)?;
-    if model_for(&current) != Some(endpoint.model) || current.path() != path.as_c_str() {
-        return Err(Error::Disconnected);
-    }
-    let (input_size, output_size) = descriptor_sizes(&handle)?.ok_or(Error::Unsupported)?;
+    let (input_size, output_size) =
+        checked_reports(endpoint, model_for(&current), current.path(), || {
+            descriptor_sizes(&handle)
+        })?;
     let firmware = descriptor_version(
         endpoint.model,
         current.vendor_id(),
@@ -631,14 +651,12 @@ impl UsbLink {
             .send(Command::Transaction(field, value, tx))
             .map_err(|_| Error::Disconnected)?;
         let mut guard = CancelGuard(self.cancelled.clone(), true);
-        let result = tokio::time::timeout(OPERATION_TIMEOUT, rx).await;
-        match result {
-            Ok(Ok(result)) => {
+        match within_operation(rx).await? {
+            Ok(result) => {
                 guard.1 = false;
                 result
             }
-            Ok(Err(_)) => Err(Error::Disconnected),
-            Err(_) => Err(Error::Timeout),
+            Err(_) => Err(Error::Disconnected),
         }
     }
 }
@@ -663,11 +681,7 @@ impl Link for UsbLink {
             return false;
         };
         matches!(
-            tokio::time::timeout(
-                OPERATION_TIMEOUT,
-                tokio::task::spawn_blocking(move || worker.join())
-            )
-            .await,
+            within_operation(tokio::task::spawn_blocking(move || worker.join())).await,
             Ok(Ok(Ok(true)))
         )
     }
@@ -811,6 +825,26 @@ mod tests {
                 "worker wait {:?}, cancelled={cancel}, no reopening or subsequent command",
                 start.elapsed()
             );
+        }
+    }
+
+    // Tokio polls a ready result before its timer, even after the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn ready_timeout_after_worker_deadline_cannot_reopen() {
+        for millis in [4999, 5000, 5001] {
+            let (mut link, receiver) = test_link();
+            link.worker = Some(std::thread::spawn(|| true));
+            let mut read = link.read(Field::Firmware);
+            assert!(futures_util::poll!(&mut read).is_pending());
+            let Command::Transaction(_, _, response) = receiver.try_recv().unwrap();
+            response.send(Err(Error::Timeout)).unwrap();
+            tokio::time::advance(Duration::from_millis(millis)).await;
+            assert_eq!(read.await, Err(Error::Timeout));
+            tokio::time::resume();
+            let reopen = link.retire_firmware_timeout().await;
+            assert_eq!(reopen, millis < 5000);
+            eprintln!("ready worker at {millis} ms: reopen={reopen}");
+            tokio::time::pause();
         }
     }
 
