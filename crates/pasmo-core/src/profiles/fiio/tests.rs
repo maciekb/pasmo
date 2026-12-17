@@ -247,7 +247,7 @@ fn control_rejects_bad_structure_and_nonrepresentable_values() {
         ("index=\"0\"", "index=\"+0\""),
         ("<eq index=\"0\">", "<eq index=\"0\"xml:lang=\"en\">"),
         ("<eq index=\"0\">", "<eq index=\"0\" bad=\"<\">"),
-        ("name=\"type\">1", "name=\"type\">4"),
+        ("name=\"type\">1", "name=\"type\">7"),
         ("name=\"freq\">105", "name=\"frequency\">105"),
         ("<eqList>", "<eqList bogus=\"&invalid;\">"),
         ("&amp;", "&#x1F;"),
@@ -340,6 +340,21 @@ fn control_enforces_file_and_record_boundaries() {
             ),
         }
     }
+}
+
+#[test]
+fn source_xml_keeps_original_model_when_new_filter_type_is_exported() {
+    let source = CONTROL.replace("model=\"FIIO BTR17\"", "model=\"FIIO BTR13\"");
+    let imported = import(source.as_bytes()).unwrap();
+    let control = imported.control.unwrap();
+    assert_eq!(control.model(), "FIIO BTR13");
+    let mut changed = imported.profile;
+    changed.bands[1].shape = AllPass;
+    let output = control.export(&changed, None).unwrap();
+    let output_text = std::str::from_utf8(&output).unwrap();
+    assert!(output_text.contains("model=\"FIIO BTR13\""));
+    assert!(output_text.contains("<param name=\"type\">6</param>"));
+    assert_eq!(parse(&output).unwrap(), changed);
 }
 
 #[test]

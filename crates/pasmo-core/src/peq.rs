@@ -31,7 +31,10 @@ impl Profile {
     pub fn response<const N: usize>(&self) -> [f32; N] {
         let mut db = [self.preamp as f32 / 10.; N];
         for band in &self.bands {
-            if band.gain == 0 || band.q == 0 || !(MIN_HZ..=MAX_HZ).contains(&band.hz) {
+            if band.q == 0
+                || !(MIN_HZ..=MAX_HZ).contains(&band.hz)
+                || (band.gain == 0 && band.shape.uses_gain())
+            {
                 continue;
             }
             let (num, den) = coefficients(*band);
@@ -49,32 +52,43 @@ impl Profile {
 }
 
 // RBJ biquads, with Q controlling the transition for shelf filters as well.
+// Gain is unused by band-pass, low-pass, high-pass and all-pass responses.
 fn coefficients(band: Band) -> ([f64; 3], [f64; 3]) {
     let (sin, cos) = (TAU * band.hz as f64 / 48_000.).sin_cos();
-    let a = 10_f64.powf(band.gain as f64 / 400.);
     let alpha = sin * 50. / band.q as f64;
-    if band.shape == Shape::Peak {
-        let terms = |t| [1. + t, -2. * cos, 1. - t];
-        return (terms(alpha * a), terms(alpha / a));
+    let den = [1. + alpha, -2. * cos, 1. - alpha];
+    match band.shape {
+        Shape::Peak => {
+            let a = 10_f64.powf(band.gain as f64 / 400.);
+            let terms = |t| [1. + t, -2. * cos, 1. - t];
+            (terms(alpha * a), terms(alpha / a))
+        }
+        Shape::LowShelf | Shape::HighShelf => {
+            let a = 10_f64.powf(band.gain as f64 / 400.);
+            let sign = if band.shape == Shape::LowShelf {
+                1.
+            } else {
+                -1.
+            };
+            let p = a + 1.;
+            let m = a - 1.;
+            let slope = 2. * a.sqrt() * alpha;
+            let n = p - sign * m * cos;
+            let d = p + sign * m * cos;
+            (
+                [
+                    a * (n + slope),
+                    2. * a * (sign * m - p * cos),
+                    a * (n - slope),
+                ],
+                [d + slope, -2. * (sign * m + p * cos), d - slope],
+            )
+        }
+        Shape::BandPass => ([alpha, 0., -alpha], den),
+        Shape::LowPass => ([(1. - cos) / 2., 1. - cos, (1. - cos) / 2.], den),
+        Shape::HighPass => ([(1. + cos) / 2., -(1. + cos), (1. + cos) / 2.], den),
+        Shape::AllPass => ([1. - alpha, -2. * cos, 1. + alpha], den),
     }
-    let sign = if band.shape == Shape::LowShelf {
-        1.
-    } else {
-        -1.
-    };
-    let p = a + 1.;
-    let m = a - 1.;
-    let slope = 2. * a.sqrt() * alpha;
-    let n = p - sign * m * cos;
-    let d = p + sign * m * cos;
-    (
-        [
-            a * (n + slope),
-            2. * a * (sign * m - p * cos),
-            a * (n - slope),
-        ],
-        [d + slope, -2. * (sign * m + p * cos), d - slope],
-    )
 }
 
 #[cfg(test)]
@@ -87,6 +101,35 @@ mod tests {
             assert_eq!(frequency(position(hz)), hz);
         }
         assert_eq!((frequency(-0.2), frequency(1.1)), (20, 20_000));
+    }
+
+    #[test]
+    fn response_preview_supports_band_low_high_and_all_pass() {
+        let mut profile = Profile::flat();
+        profile.bands = vec![Band {
+            hz: 1000,
+            gain: 60,
+            q: 71,
+            shape: Shape::LowPass,
+        }];
+        let low = profile.response::<256>();
+        assert!(low[0] > -0.1 && low[255] < -20.);
+        profile.bands[0].shape = Shape::HighPass;
+        let high = profile.response::<256>();
+        assert!(high[0] < -20. && high[255] > -0.1);
+        profile.bands[0].shape = Shape::BandPass;
+        let band = profile.response::<256>();
+        let peak = band
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap();
+        let expected = position(1000) * 255.;
+        assert!((peak.0 as f32 - expected).abs() < 4.);
+        assert!(band[0] < -10. && band[255] < -10.);
+        profile.bands[0].shape = Shape::AllPass;
+        let all = profile.response::<256>();
+        assert!(all.iter().all(|db| db.abs() < 0.01));
     }
 
     #[test]

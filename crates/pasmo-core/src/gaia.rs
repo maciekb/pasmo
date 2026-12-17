@@ -26,15 +26,20 @@ pub(crate) fn encode_band(band: Band) -> Result<[u8; 7], Error> {
     {
         return Err(Error::InvalidValue);
     }
-    let gain = band.gain.to_be_bytes();
-    let hz = (band.hz as u16).to_be_bytes();
-    let q = band.q.to_be_bytes();
-    let shape = match band.shape {
-        Shape::Peak => 0,
-        Shape::LowShelf => 1,
-        Shape::HighShelf => 2,
-    };
-    Ok([gain[0], gain[1], hz[0], hz[1], q[0], q[1], shape])
+    let (gain, hz, q) = (
+        band.gain.to_be_bytes(),
+        (band.hz as u16).to_be_bytes(),
+        band.q.to_be_bytes(),
+    );
+    Ok([
+        gain[0],
+        gain[1],
+        hz[0],
+        hz[1],
+        q[0],
+        q[1],
+        band.shape.code(),
+    ])
 }
 
 pub(crate) fn decode_band(data: &[u8]) -> Result<Band, Error> {
@@ -45,12 +50,7 @@ pub(crate) fn decode_band(data: &[u8]) -> Result<Band, Error> {
         gain: i16::from_be_bytes([*a, *b]),
         hz: u16::from_be_bytes([*c, *d]) as u32,
         q: u16::from_be_bytes([*e, *f]),
-        shape: match shape {
-            0 => Shape::Peak,
-            1 => Shape::LowShelf,
-            2 => Shape::HighShelf,
-            _ => return Err(Error::InvalidReply),
-        },
+        shape: Shape::from_code(*shape).ok_or(Error::InvalidReply)?,
     })
 }
 
@@ -236,7 +236,7 @@ mod tests {
             Ok(Some(value))
         );
         assert_eq!(
-            decode_band(&[0, 0, 0, 20, 0, 25, 3]),
+            decode_band(&[0, 0, 0, 20, 0, 25, 7]),
             Err(Error::InvalidReply)
         );
     }

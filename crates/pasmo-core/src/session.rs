@@ -88,8 +88,12 @@ impl Snapshot {
                 .is_some()
     }
 
-    pub fn peak_only(&self) -> bool {
+    pub fn legacy_curve_requires_custom(&self) -> bool {
         self.endpoint.route == Route::Classic && self.endpoint.model != Model::Btr17
+    }
+
+    pub fn supports_shape(&self, shape: Shape) -> bool {
+        self.endpoint.model.supports_shape(shape)
     }
 
     pub fn min_gain(&self) -> i16 {
@@ -122,7 +126,7 @@ impl Snapshot {
                 if (20..=20000).contains(&hz)
                     && (self.min_gain()..=120).contains(&gain)
                     && (25..=800).contains(&q)
-                    && (!self.peak_only() || shape == Shape::Peak) => {}
+                    && self.supports_shape(shape) => {}
             (Field::Preamp, Value::Number(-120..=120))
             | (Field::Balance, Value::Number(-12..=12))
             | (Field::Volume, Value::Number(0..=120))
@@ -151,10 +155,25 @@ impl Connection {
                 values: HashMap::new(),
             },
         };
-        if let Err(e) = connection.refresh().await {
+        let mut result = connection.read_bank(None).await;
+        let endpoint = &connection.data.endpoint;
+        if result == Err(Error::Timeout)
+            && endpoint.route == Route::Usb
+            && endpoint.model == Model::Btr17
+            && connection.link.retire_firmware_timeout().await
+        {
+            // Keep only the slot for the DSP settling check across handles.
+            let previous = connection.data.number(Field::Preset);
+            connection.data.values.clear();
+            connection.link =
+                crate::usb::open(endpoint, crate::usb::VersionSource::Descriptor).await?;
+            result = connection.read_bank(previous).await;
+        }
+        if let Err(e) = result {
             connection.link.close().await;
             return Err(e);
         }
+        connection.bump();
         Ok(connection)
     }
 
@@ -169,6 +188,11 @@ impl Connection {
         match self.link.read(field).await {
             Ok(value) => {
                 self.data.values.insert(field, value);
+            }
+            Err(e @ (Error::Unsupported | Error::Rejected))
+                if self.data.legacy_curve_requires_custom() && matches!(field, Field::Band(_)) =>
+            {
+                return Err(e);
             }
             Err(Error::Unsupported | Error::Rejected) => {
                 self.data.values.remove(&field);
@@ -222,7 +246,7 @@ impl Connection {
                 (Model::K17, _, 17 | 255)
                     | (Model::Btr13 | Model::Btr15, _, 11 | 240)
                     | (Model::Btr17, Route::Classic | Route::Ble, 240)
-            ) && (!self.data.peak_only() || self.data.editable());
+            ) && (!self.data.legacy_curve_requires_custom() || self.data.editable());
         }
         if model != Model::K17 {
             self.fetch(Field::Eq).await?;
@@ -358,6 +382,9 @@ pub enum Command {
         revision: u64,
         profile: Profile,
     },
+    Save {
+        revision: u64,
+    },
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
@@ -376,7 +403,33 @@ pub struct Session {
     verified: Vec<Field>,
 }
 
+fn loses_route(error: Error) -> bool {
+    matches!(
+        error,
+        Error::Timeout
+            | Error::EqUnavailable
+            | Error::InvalidReply
+            | Error::Disconnected
+            | Error::UnknownOutcome
+    )
+}
+
 impl Session {
+    #[cfg(test)]
+    pub(crate) fn with_test_link(endpoint: Endpoint, link: Box<dyn Link>) -> Self {
+        Self {
+            active: Some(Connection {
+                link,
+                data: Snapshot {
+                    endpoint,
+                    revision: 0,
+                    values: HashMap::new(),
+                },
+            }),
+            ..Self::default()
+        }
+    }
+
     pub fn state(&self) -> State {
         State {
             active: self.active.as_ref().map(|c| c.data.clone()),
@@ -453,7 +506,10 @@ impl Session {
             }
             other => other,
         };
-        let writing = matches!(command, Command::Set { .. } | Command::Replace { .. });
+        let writing = matches!(
+            command,
+            Command::Set { .. } | Command::Replace { .. } | Command::Save { .. }
+        );
         if writing && (self.blocked || self.settling || self.mismatch()) {
             return Err(Error::Conflict);
         }
@@ -483,14 +539,7 @@ impl Session {
             _ => self.run(command).await,
         };
         if let Err(error) = result {
-            if matches!(
-                error,
-                Error::Timeout
-                    | Error::EqUnavailable
-                    | Error::InvalidReply
-                    | Error::Disconnected
-                    | Error::UnknownOutcome
-            ) {
+            if loses_route(error) {
                 if let Some(mut active) = self.active.take() {
                     active.link.close().await;
                 }
@@ -556,9 +605,41 @@ impl Session {
         Ok(())
     }
 
+    async fn peer_conflict(&mut self, error: Error) -> Error {
+        // A changed preset is recoverable on the same link, a fenced USB handle is not.
+        if loses_route(error)
+            && self
+                .paired
+                .as_ref()
+                .is_some_and(|p| p.data.endpoint.route == Route::Usb)
+        {
+            self.unlink().await;
+        }
+        Error::Conflict
+    }
+
     async fn run(&mut self, command: Command) -> Result<(), Error> {
         let active = self.active.as_mut().ok_or(Error::Disconnected)?;
         let (revision, changes) = match command {
+            Command::Save { revision } => {
+                if revision != active.data.revision {
+                    return Err(Error::Stale);
+                }
+                if active.data.endpoint.model != Model::K17
+                    || active.data.endpoint.route != Route::Serial
+                {
+                    return Err(Error::Unsupported);
+                }
+                let Some(Value::Number(preset)) = active.data.value(Field::Preset) else {
+                    return Err(Error::Unavailable);
+                };
+                if !(7..=0x10).contains(&preset) || !active.data.editable() {
+                    return Err(Error::Denied);
+                }
+                active.check_preset().await?;
+                // Only the transport knows whether a save byte could have been sent.
+                return active.link.save(preset).await;
+            }
             Command::Set {
                 revision,
                 field,
@@ -591,22 +672,24 @@ impl Session {
         }
         for (field, value) in changes {
             if let Some(peer) = &mut self.paired
-                && peer.check_preset().await.is_err()
+                && let Err(error) = peer.check_preset().await
             {
-                return Err(Error::Conflict);
+                return Err(self.peer_conflict(error).await);
             }
             active.change(field, value).await?;
             self.verified.push(field);
         }
-        if let Some(peer) = &mut self.paired
-            && (peer.refresh().await.is_err()
-                || peer.data.value(Field::Preset) != active.data.value(Field::Preset))
-        {
-            return Err(Error::Conflict);
+        if let Some(peer) = &mut self.paired {
+            if let Err(error) = peer.refresh().await {
+                return Err(self.peer_conflict(error).await);
+            }
+            if peer.data.value(Field::Preset) != active.data.value(Field::Preset) {
+                return Err(Error::Conflict);
+            }
         }
         Ok(())
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

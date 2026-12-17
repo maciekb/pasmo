@@ -31,6 +31,7 @@ pub(super) enum Message {
 pub(super) enum Operation {
     Read,
     Write,
+    Save,
 }
 
 impl Operation {
@@ -38,11 +39,19 @@ impl Operation {
         match self {
             Self::Read => l.tr("Read device", "Odczyt urządzenia"),
             Self::Write => l.tr("Write and verify", "Zapis i weryfikacja"),
+            Self::Save => l.tr("Save to device", "Zapis w urządzeniu"),
         }
     }
 }
 
 impl Message {
+    pub(super) fn save_result(result: Result<(), Error>) -> Self {
+        match result {
+            Ok(()) => Self::Text("Saved to device", "Zapisano w urządzeniu"),
+            Err(error) => Self::Failed(Operation::Save, error, Vec::new()),
+        }
+    }
+
     pub(super) fn render(&self, l: Language) -> SharedString {
         match self {
             Self::Text(en, pl) => l.tr(en, pl).into(),
@@ -134,6 +143,32 @@ impl Message {
                 }
                 text.into()
             }
+        }
+    }
+}
+
+#[test]
+fn k17_save_status_requires_confirmation() {
+    for result in [
+        Ok(()),
+        Err(Error::UnknownOutcome),
+        Err(Error::Disconnected),
+        Err(Error::Stale),
+    ] {
+        let message = Message::save_result(result);
+        println!(
+            "{result:?}: {} | {}",
+            message.render(Language(false)),
+            message.render(Language(true))
+        );
+        match result {
+            Ok(()) => assert!(matches!(
+                message,
+                Message::Text("Saved to device", "Zapisano w urządzeniu")
+            )),
+            Err(expected) => assert!(
+                matches!(message, Message::Failed(Operation::Save, error, fields) if error == expected && fields.is_empty())
+            ),
         }
     }
 }

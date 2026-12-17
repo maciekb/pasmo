@@ -8,6 +8,8 @@ struct Unit(Arc<Mutex<Device>>);
 struct Device {
     values: HashMap<Field, Value>,
     writes: Vec<(Field, Value)>,
+    saves: Vec<i32>,
+    save_error: Option<Error>,
     lose_on: Option<Field>,
     reject_on: Option<Field>,
     change_preset_on: Option<Field>,
@@ -59,6 +61,15 @@ impl Link for Unit {
         }
         Ok(())
     }
+
+    async fn save(&mut self, preset: i32) -> Result<(), Error> {
+        let mut unit = self.0.lock().unwrap();
+        if let Some(error) = unit.save_error {
+            return Err(error);
+        }
+        unit.saves.push(preset);
+        Ok(())
+    }
 }
 
 async fn setup(route: Route, preset: i32) -> (Session, Unit) {
@@ -104,6 +115,128 @@ fn edit(session: &Session) -> Command {
         revision: session.state().active.unwrap().revision,
         field: Field::Preamp,
         value: Value::Number(-25),
+    }
+}
+
+#[test]
+fn shape_capability_is_limited_to_btr13() {
+    for shape in [
+        Shape::Peak,
+        Shape::LowShelf,
+        Shape::HighShelf,
+        Shape::BandPass,
+        Shape::LowPass,
+        Shape::HighPass,
+        Shape::AllPass,
+    ] {
+        assert!(Model::Btr13.supports_shape(shape));
+    }
+    for model in [
+        Model::Btr15,
+        Model::Btr7,
+        Model::Btr17,
+        Model::Eh11,
+        Model::K17,
+    ] {
+        assert!(model.supports_shape(Shape::LowShelf));
+        assert!(!model.supports_shape(Shape::BandPass));
+        assert!(!model.supports_shape(Shape::AllPass));
+    }
+}
+
+#[tokio::test]
+async fn save_is_only_available_for_k17_serial() {
+    let (mut session, unit) = setup(Route::Usb, 160).await;
+    let revision = session.state().active.unwrap().revision;
+    assert_eq!(
+        session.execute(Command::Save { revision }).await,
+        Err(Error::Unsupported)
+    );
+    assert!(unit.0.lock().unwrap().writes.is_empty());
+    assert!(!session.state().blocked);
+}
+
+fn k17_session(preset: i32, unit: &Unit) -> Session {
+    unit.0
+        .lock()
+        .unwrap()
+        .values
+        .insert(Field::Preset, Value::Number(preset));
+    Session::k17_fixture(preset, Box::new(unit.clone()), false)
+}
+
+impl Session {
+    pub(crate) fn k17_fixture(preset: i32, link: Box<dyn Link>, blocked: bool) -> Self {
+        Session {
+            active: Some(Connection {
+                link,
+                data: Snapshot {
+                    endpoint: Endpoint {
+                        id: "serial".into(),
+                        name: "K17".into(),
+                        model: Model::K17,
+                        route: Route::Serial,
+                    },
+                    revision: 7,
+                    values: HashMap::from([(Field::Preset, Value::Number(preset))]),
+                },
+            }),
+            blocked,
+            ..Session::default()
+        }
+    }
+}
+
+#[tokio::test]
+async fn k17_save_requires_current_revision_editable_slot_and_live_preset() {
+    let unit = Unit::default();
+    let mut session = k17_session(8, &unit);
+    session
+        .execute(Command::Save { revision: 7 })
+        .await
+        .unwrap();
+    assert_eq!(unit.0.lock().unwrap().saves, [8]);
+    assert!(unit.0.lock().unwrap().writes.is_empty());
+
+    let unit = Unit::default();
+    let mut session = k17_session(8, &unit);
+    assert_eq!(
+        session.execute(Command::Save { revision: 6 }).await,
+        Err(Error::Stale)
+    );
+    assert!(unit.0.lock().unwrap().saves.is_empty());
+
+    let unit = Unit::default();
+    let mut session = k17_session(2, &unit);
+    assert_eq!(
+        session.execute(Command::Save { revision: 7 }).await,
+        Err(Error::Denied)
+    );
+    assert!(unit.0.lock().unwrap().saves.is_empty());
+
+    let unit = Unit::default();
+    let mut session = k17_session(8, &unit);
+    unit.0
+        .lock()
+        .unwrap()
+        .values
+        .insert(Field::Preset, Value::Number(9));
+    assert_eq!(
+        session.execute(Command::Save { revision: 7 }).await,
+        Err(Error::Stale)
+    );
+    assert!(unit.0.lock().unwrap().saves.is_empty());
+
+    for error in [Error::Timeout, Error::UnknownOutcome] {
+        let unit = Unit::default();
+        let mut session = k17_session(8, &unit);
+        unit.0.lock().unwrap().save_error = Some(error);
+        assert_eq!(
+            session.execute(Command::Save { revision: 7 }).await,
+            Err(error)
+        );
+        assert!(session.state().blocked);
+        assert!(session.state().active.is_none());
     }
 }
 
@@ -403,4 +536,9 @@ async fn peer_motion_during_refresh_does_not_unlink_or_require_a_manual_switch()
     assert!(!state.blocked);
     assert_eq!(state.paired.unwrap().number(Field::Preset), Some(160));
     assert_eq!(state.active.unwrap().number(Field::Preset), Some(160));
+}
+
+pub(crate) async fn ble_with_write_count(preset: i32) -> (Session, impl Fn() -> usize) {
+    let (session, unit) = setup(Route::Ble, preset).await;
+    (session, move || unit.0.lock().unwrap().writes.len())
 }

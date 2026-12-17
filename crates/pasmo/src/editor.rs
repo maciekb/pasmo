@@ -22,7 +22,7 @@ pub struct Limits {
     pub min_q: u16,
     pub max_q: u16,
     pub q_step: u16,
-    pub peak_only: bool,
+    pub new_filters: bool,
     pub exact_decimal: bool,
 }
 
@@ -170,7 +170,7 @@ impl Editor {
                 min_q: 10,
                 max_q: 1000,
                 q_step: 1,
-                peak_only: false,
+                new_filters: false,
                 exact_decimal: false,
             },
             language,
@@ -853,36 +853,48 @@ impl Render for Editor {
                             )
                             .child(
                                 h_flex().flex_wrap().gap_1().children(
-                                    [Shape::Peak, Shape::LowShelf, Shape::HighShelf]
-                                        .into_iter()
-                                        .map(|shape| {
-                                            let id = match shape {
-                                                Shape::Peak => "peak",
-                                                Shape::LowShelf => "low",
-                                                Shape::HighShelf => "high",
-                                            };
-                                            let active = self
-                                                .draft
-                                                .bands
-                                                .get(selected)
-                                                .is_some_and(|b| b.shape == shape);
-                                            choice(id, l.filter(shape), active, l)
-                                                .disabled(
-                                                    !enabled
-                                                        || !has_band
-                                                        || (self.limits.peak_only
-                                                            && shape != Shape::Peak),
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(band) =
-                                                        this.draft.bands.get_mut(this.selected)
-                                                        && band.shape != shape
-                                                    {
-                                                        band.shape = shape;
-                                                        cx.notify();
-                                                    }
-                                                }))
-                                        }),
+                                    (if self.limits.new_filters {
+                                        &[
+                                            Shape::Peak,
+                                            Shape::LowShelf,
+                                            Shape::HighShelf,
+                                            Shape::BandPass,
+                                            Shape::LowPass,
+                                            Shape::HighPass,
+                                            Shape::AllPass,
+                                        ][..]
+                                    } else {
+                                        &[Shape::Peak, Shape::LowShelf, Shape::HighShelf][..]
+                                    })
+                                    .iter()
+                                    .copied()
+                                    .map(|shape| {
+                                        let id = match shape {
+                                            Shape::Peak => "peak",
+                                            Shape::LowShelf => "low",
+                                            Shape::HighShelf => "high",
+                                            Shape::BandPass => "band-pass",
+                                            Shape::LowPass => "low-pass",
+                                            Shape::HighPass => "high-pass",
+                                            Shape::AllPass => "all-pass",
+                                        };
+                                        let active = self
+                                            .draft
+                                            .bands
+                                            .get(selected)
+                                            .is_some_and(|b| b.shape == shape);
+                                        choice(id, l.filter(shape), active, l)
+                                            .disabled(!enabled || !has_band)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(band) =
+                                                    this.draft.bands.get_mut(this.selected)
+                                                    && band.shape != shape
+                                                {
+                                                    band.shape = shape;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                    }),
                                 ),
                             ),
                     ),

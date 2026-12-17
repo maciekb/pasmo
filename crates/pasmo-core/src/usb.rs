@@ -163,6 +163,15 @@ fn access_error(error: hidapi::HidError) -> Error {
     }
 }
 
+async fn within_operation<F: Future>(operation: F) -> Result<F::Output, Error> {
+    let deadline = tokio::time::Instant::now() + OPERATION_TIMEOUT;
+    // Tokio polls the operation first when both it and the timer are ready.
+    match tokio::time::timeout_at(deadline, operation).await {
+        Ok(result) if tokio::time::Instant::now() < deadline => Ok(result),
+        _ => Err(Error::Timeout),
+    }
+}
+
 async fn with_hid_manager<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
@@ -202,9 +211,8 @@ async fn with_hid_manager<T: Send + 'static>(
     #[cfg(not(target_os = "macos"))]
     let result = tokio::task::spawn_blocking(work);
 
-    tokio::time::timeout(OPERATION_TIMEOUT, result)
-        .await
-        .map_err(|_| Error::Timeout)?
+    within_operation(result)
+        .await?
         .map_err(|_| Error::Unavailable)?
 }
 
@@ -269,14 +277,58 @@ fn bcd_version(bcd: u16) -> Option<Value> {
     ))
 }
 
-struct Device {
-    handle: HidDevice,
+#[derive(Clone, Copy)]
+pub(super) enum VersionSource {
+    Hid,
+    Descriptor,
+}
+
+trait Reports: Send + 'static {
+    fn receive(&mut self, input: &mut [u8], millis: i32) -> Result<usize, Error>;
+    fn send(&mut self, output: &[u8]) -> Result<usize, Error>;
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+impl Reports for HidDevice {
+    fn receive(&mut self, input: &mut [u8], millis: i32) -> Result<usize, Error> {
+        self.read_timeout(input, millis)
+            .map_err(|_| Error::Disconnected)
+    }
+    fn send(&mut self, output: &[u8]) -> Result<usize, Error> {
+        self.write(output).map_err(|_| Error::Disconnected)
+    }
+}
+
+struct Device<H = HidDevice> {
+    handle: H,
     model: Model,
     firmware: Option<Value>,
+    source: VersionSource,
     input_size: usize,
     output_size: usize,
     sequence: u16,
     fenced: bool,
+}
+
+fn descriptor_version(model: Model, vendor: u16, product: u16, release: u16) -> Option<Value> {
+    match (model, vendor, product) {
+        (Model::Btr17, 0x2972, 0x0088) => bcd_version(release),
+        _ => None,
+    }
+}
+
+fn checked_reports(
+    endpoint: &Endpoint,
+    actual_model: Option<Model>,
+    actual_path: &std::ffi::CStr,
+    sizes: impl FnOnce() -> Result<Option<(usize, usize)>, Error>,
+) -> Result<(usize, usize), Error> {
+    if actual_model != Some(endpoint.model) || encode_path(actual_path.to_bytes()) != endpoint.id {
+        return Err(Error::Disconnected);
+    }
+    sizes()?.ok_or(Error::Unsupported)
 }
 
 fn open_blocking(endpoint: &Endpoint) -> Result<Device, Error> {
@@ -294,22 +346,21 @@ fn open_blocking(endpoint: &Endpoint) -> Result<Device, Error> {
     }
     let handle = api.open_path(&path).map_err(access_error)?;
     let current = handle.get_device_info().map_err(access_error)?;
-    if model_for(&current) != Some(endpoint.model) || current.path() != path.as_c_str() {
-        return Err(Error::Disconnected);
-    }
-    let (input_size, output_size) = descriptor_sizes(&handle)?.ok_or(Error::Unsupported)?;
-    let firmware = if endpoint.model == Model::Btr17
-        && current.vendor_id() == 0x2972
-        && current.product_id() == 0x0088
-    {
-        bcd_version(current.release_number())
-    } else {
-        None
-    };
+    let (input_size, output_size) =
+        checked_reports(endpoint, model_for(&current), current.path(), || {
+            descriptor_sizes(&handle)
+        })?;
+    let firmware = descriptor_version(
+        endpoint.model,
+        current.vendor_id(),
+        current.product_id(),
+        current.release_number(),
+    );
     Ok(Device {
         handle,
         model: endpoint.model,
         firmware,
+        source: VersionSource::Hid,
         input_size,
         output_size,
         sequence: 0,
@@ -360,6 +411,7 @@ fn request(
     firmware: Option<Value>,
 ) -> Result<(u8, Vec<u8>), Error> {
     match (field, value) {
+        (Field::Firmware, None) if model == Model::Btr17 => Ok((0x0b, vec![])),
         (Field::Preset, None) => Ok((0x16, vec![])),
         (Field::Eq, None) => Ok((0x1a, vec![])),
         (Field::Preamp, None) => Ok((0x17, vec![])),
@@ -386,6 +438,7 @@ fn request(
             if !(20..=20_000).contains(&band.hz)
                 || !(low..=120).contains(&band.gain)
                 || !(25..=800).contains(&band.q)
+                || !model.supports_shape(band.shape)
             {
                 return Err(Error::InvalidValue);
             }
@@ -393,11 +446,7 @@ fn request(
             payload.extend_from_slice(&band.gain.to_be_bytes());
             payload.extend_from_slice(&(band.hz as u16).to_be_bytes());
             payload.extend_from_slice(&band.q.to_be_bytes());
-            payload.push(match band.shape {
-                Shape::Peak => 0,
-                Shape::LowShelf => 1,
-                Shape::HighShelf => 2,
-            });
+            payload.push(band.shape.code());
             Ok((0x15, payload))
         }
         (Field::Band(_), _) | (Field::Preset | Field::Eq | Field::Preamp, Some(_)) => {
@@ -414,6 +463,7 @@ fn reply(field: Field, model: Model, report: &[u8]) -> Result<Option<Value>, Err
         Field::Eq => 0x1a,
         Field::Preamp => 0x17,
         Field::Band(_) => 0x15,
+        Field::Firmware => 0x0b,
         _ => return Err(Error::Unsupported),
     };
     let report = if report.first() == Some(&REPORT_ID) {
@@ -437,16 +487,17 @@ fn reply(field: Field, model: Model, report: &[u8]) -> Result<Option<Value>, Err
         Field::Preamp if payload.len() == 2 => {
             Value::Number(i32::from(i16::from_be_bytes([payload[0], payload[1]])))
         }
+        Field::Firmware if model == Model::Btr17 && payload.len() == 2 => {
+            Value::Firmware(payload[0], payload[1])
+        }
         Field::Band(index) if payload.len() == 8 => {
             if payload[0] != index {
                 return Ok(None);
             }
-            let shape = match payload[7] {
-                0 => Shape::Peak,
-                1 => Shape::LowShelf,
-                2 => Shape::HighShelf,
-                _ => return Err(Error::InvalidReply),
-            };
+            let shape = Shape::from_code(payload[7]).ok_or(Error::InvalidReply)?;
+            if !model.supports_shape(shape) {
+                return Err(Error::InvalidReply);
+            }
             Value::Band(Band {
                 gain: i16::from_be_bytes([payload[1], payload[2]]),
                 hz: u32::from(u16::from_be_bytes([payload[3], payload[4]])),
@@ -459,7 +510,7 @@ fn reply(field: Field, model: Model, report: &[u8]) -> Result<Option<Value>, Err
     Ok(Some(value))
 }
 
-impl Device {
+impl<H: Reports> Device<H> {
     fn transact(&mut self, field: Field, value: Option<Value>) -> Result<Option<Value>, Error> {
         if self.fenced {
             return Err(Error::Stale);
@@ -479,37 +530,53 @@ impl Device {
         field: Field,
         value: Option<Value>,
     ) -> Result<Option<Value>, Error> {
-        if field == Field::Firmware && value.is_none() {
+        let request = request(field, value, self.model, self.firmware)?;
+        if field == Field::Firmware && matches!(self.source, VersionSource::Descriptor) {
             return self.firmware.map(Some).ok_or(Error::Unsupported);
         }
-        let (command, payload) = request(field, value, self.model, self.firmware)?;
+        let result = self.exchange_request(field, value, request)?;
+        if field == Field::Firmware {
+            self.firmware = result;
+        }
+        Ok(result)
+    }
+
+    fn exchange_request(
+        &mut self,
+        field: Field,
+        value: Option<Value>,
+        (command, payload): (u8, Vec<u8>),
+    ) -> Result<Option<Value>, Error> {
         // Clear queued unsolicited or old reports before issuing a new request.
         let mut input = vec![0; self.input_size + 1];
         for count in 0..=64 {
-            let size = self
-                .handle
-                .read_timeout(&mut input, 0)
-                .map_err(|_| Error::Disconnected)?;
+            let size = self.handle.receive(&mut input, 0)?;
             if size == 0 {
                 break;
             }
             if count == 64 {
-                self.fenced = true;
-                return Err(Error::Stale);
+                // Stale on a read means preset motion. Only a write needs the
+                // distinction that nothing was sent before retiring this link.
+                return Err(if value.is_some() {
+                    Error::Stale
+                } else {
+                    Error::InvalidReply
+                });
             }
         }
-        self.sequence = self.sequence.wrapping_add(1);
-        let packet = frame(self.sequence, command, &payload, value.is_some());
+        let packet = frame(
+            take_sequence(&mut self.sequence),
+            command,
+            &payload,
+            value.is_some(),
+        );
         if packet.len() > self.output_size {
             return Err(Error::Unsupported);
         }
         let mut output = vec![0; self.output_size + 1];
         output[0] = REPORT_ID;
         output[1..1 + packet.len()].copy_from_slice(&packet);
-        let written = self
-            .handle
-            .write(&output)
-            .map_err(|_| Error::Disconnected)?;
+        let written = self.handle.send(&output)?;
         if written != output.len() {
             self.fenced = true;
             return Err(Error::Disconnected);
@@ -517,10 +584,10 @@ impl Device {
         if value.is_some() {
             return Ok(None);
         }
-        let deadline = Instant::now() + REPLY_TIMEOUT;
+        let deadline = self.handle.now() + REPLY_TIMEOUT;
         let mut malformed = false;
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.saturating_duration_since(self.handle.now());
             if remaining.is_zero() {
                 self.fenced = true;
                 return Err(if malformed {
@@ -530,11 +597,8 @@ impl Device {
                 });
             }
             let millis = remaining.as_millis().max(1).min(i32::MAX as u128) as i32;
-            let size = self
-                .handle
-                .read_timeout(&mut input, millis)
-                .map_err(|_| Error::Disconnected)?;
-            if size == 0 {
+            let size = self.handle.receive(&mut input, millis)?;
+            if size == 0 || self.handle.now() >= deadline {
                 continue;
             }
             match reply(field, self.model, &input[..size]) {
@@ -547,6 +611,12 @@ impl Device {
     }
 }
 
+fn take_sequence(sequence: &mut u16) -> u16 {
+    let current = *sequence;
+    *sequence = sequence.wrapping_add(1);
+    current
+}
+
 enum Command {
     Transaction(
         Field,
@@ -556,6 +626,7 @@ enum Command {
 }
 
 struct UsbLink {
+    worker: Option<std::thread::JoinHandle<bool>>,
     sender: Option<mpsc::Sender<Command>>,
     cancelled: Arc<AtomicBool>,
 }
@@ -585,14 +656,12 @@ impl UsbLink {
             .send(Command::Transaction(field, value, tx))
             .map_err(|_| Error::Disconnected)?;
         let mut guard = CancelGuard(self.cancelled.clone(), true);
-        let result = tokio::time::timeout(OPERATION_TIMEOUT, rx).await;
-        match result {
-            Ok(Ok(result)) => {
+        match within_operation(rx).await? {
+            Ok(result) => {
                 guard.1 = false;
                 result
             }
-            Ok(Err(_)) => Err(Error::Disconnected),
-            Err(_) => Err(Error::Timeout),
+            Err(_) => Err(Error::Disconnected),
         }
     }
 }
@@ -607,34 +676,66 @@ impl Link for UsbLink {
     async fn write(&mut self, field: Field, value: Value, _: Option<i32>) -> Result<(), Error> {
         self.transaction(field, Some(value)).await.map(|_| ())
     }
+    async fn retire_firmware_timeout(&mut self) -> bool {
+        // A cancelled operation or a worker timeout is not a HID reply timeout.
+        if self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        self.close().await;
+        let Some(worker) = self.worker.take() else {
+            return false;
+        };
+        matches!(
+            within_operation(tokio::task::spawn_blocking(move || worker.join())).await,
+            Ok(Ok(Ok(true)))
+        )
+    }
     async fn close(&mut self) {
         self.cancelled.store(true, Ordering::Release);
         self.sender.take();
     }
 }
 
-pub(crate) async fn open(endpoint: &Endpoint) -> Result<Box<dyn Link>, Error> {
+pub(crate) async fn open(
+    endpoint: &Endpoint,
+    source: VersionSource,
+) -> Result<Box<dyn Link>, Error> {
+    #[cfg(test)]
+    if let Ok(device) = recovery::BUS.try_with(|bus| bus.open(endpoint)) {
+        return worker(device?, source);
+    }
     let endpoint = endpoint.clone();
     let device = with_hid_manager(move || open_blocking(&endpoint)).await?;
+    worker(device, source)
+}
+
+fn worker(mut device: Device<impl Reports>, source: VersionSource) -> Result<Box<dyn Link>, Error> {
     let (sender, receiver) = mpsc::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
     let worker_cancelled = cancelled.clone();
-    std::thread::Builder::new()
+    device.source = source;
+    let worker = std::thread::Builder::new()
         .name("pasmo-usb".into())
         .spawn(move || {
-            let mut device = device;
             while let Ok(Command::Transaction(field, value, response)) = receiver.recv() {
                 if worker_cancelled.load(Ordering::Acquire) {
                     break;
                 }
                 let result = device.transact(field, value);
+                let expired =
+                    field == Field::Firmware && value.is_none() && result == Err(Error::Timeout);
                 if response.send(result).is_err() {
                     break;
                 }
+                if device.fenced {
+                    return expired;
+                }
             }
+            false
         })
         .map_err(|_| Error::Unavailable)?;
     Ok(Box::new(UsbLink {
+        worker: Some(worker),
         sender: Some(sender),
         cancelled,
     }))
@@ -647,6 +748,7 @@ mod tests {
     fn test_link() -> (UsbLink, mpsc::Receiver<Command>) {
         let (sender, receiver) = mpsc::channel();
         let link = UsbLink {
+            worker: None,
             sender: Some(sender),
             cancelled: Arc::new(AtomicBool::new(false)),
         };
@@ -697,6 +799,58 @@ mod tests {
             receiver.try_recv(),
             Err(mpsc::TryRecvError::Empty)
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_deadline_and_cancellation_never_allow_reopening() {
+        for cancel in [false, true] {
+            let (mut link, receiver) = test_link();
+            let start = tokio::time::Instant::now();
+            let mut read = link.read(Field::Firmware);
+            assert!(futures_util::poll!(&mut read).is_pending());
+            let Command::Transaction(Field::Firmware, None, response) =
+                receiver.try_recv().unwrap()
+            else {
+                panic!("expected a firmware read")
+            };
+            if cancel {
+                drop(read);
+            } else {
+                assert_eq!(read.await, Err(Error::Timeout));
+                assert_eq!(start.elapsed(), Duration::from_secs(5));
+            }
+            assert!(response.send(Err(Error::Timeout)).is_err());
+            assert!(!link.retire_firmware_timeout().await);
+            assert_eq!(link.read(Field::Preset).await, Err(Error::Stale));
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            eprintln!(
+                "worker wait {:?}, cancelled={cancel}, no reopening or subsequent command",
+                start.elapsed()
+            );
+        }
+    }
+
+    // Tokio polls a ready result before its timer, even after the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn ready_timeout_after_worker_deadline_cannot_reopen() {
+        for millis in [4999, 5000, 5001] {
+            let (mut link, receiver) = test_link();
+            link.worker = Some(std::thread::spawn(|| true));
+            let mut read = link.read(Field::Firmware);
+            assert!(futures_util::poll!(&mut read).is_pending());
+            let Command::Transaction(_, _, response) = receiver.try_recv().unwrap();
+            response.send(Err(Error::Timeout)).unwrap();
+            tokio::time::advance(Duration::from_millis(millis)).await;
+            assert_eq!(read.await, Err(Error::Timeout));
+            tokio::time::resume();
+            let reopen = link.retire_firmware_timeout().await;
+            assert_eq!(reopen, millis < 5000);
+            eprintln!("ready worker at {millis} ms: reopen={reopen}");
+            tokio::time::pause();
+        }
     }
 
     #[test]
@@ -806,6 +960,88 @@ mod tests {
     }
 
     #[test]
+    fn firmware_command_and_descriptor_fallback() {
+        assert_eq!(
+            request(
+                Field::Firmware,
+                None,
+                Model::Btr17,
+                Some(Value::Firmware(1, 31))
+            ),
+            Ok((0x0b, vec![]))
+        );
+        assert_eq!(
+            request(Field::Firmware, None, Model::Btr15, None),
+            Err(Error::Unsupported)
+        );
+        assert_eq!(
+            reply(
+                Field::Firmware,
+                Model::Btr17,
+                &[7, 0xbb, 0x0b, 0, 0, 0x0b, 2, 1, 34, 0, 0xee]
+            ),
+            Ok(Some(Value::Firmware(1, 34)))
+        );
+        // A descriptor is only a source for a newly opened handle.
+        assert_eq!(
+            descriptor_version(Model::Btr17, 0x2972, 0x0088, 0x0131),
+            Some(Value::Firmware(1, 31))
+        );
+        for (model, vid, pid) in [
+            (Model::Btr17, 0x2972, 0x0087),
+            (Model::Btr17, 0x2971, 0x0088),
+            (Model::Btr15, 0x2972, 0x0088),
+        ] {
+            assert_eq!(descriptor_version(model, vid, pid, 0x0134), None);
+        }
+    }
+
+    #[test]
+    fn hid_sequence_starts_at_zero() {
+        let mut sequence = 0;
+        assert_eq!(take_sequence(&mut sequence), 0);
+        assert_eq!(take_sequence(&mut sequence), 1);
+        assert_eq!(take_sequence(&mut sequence), 2);
+        sequence = u16::MAX;
+        assert_eq!(take_sequence(&mut sequence), u16::MAX);
+        assert_eq!(take_sequence(&mut sequence), 0);
+    }
+
+    #[test]
+    fn shape_capability_is_model_specific() {
+        assert!(Model::Btr13.supports_shape(Shape::AllPass));
+        assert!(!Model::Btr17.supports_shape(Shape::BandPass));
+        assert_eq!(
+            request(
+                Field::Band(0),
+                Some(Value::Band(Band {
+                    hz: 1000,
+                    gain: 0,
+                    q: 100,
+                    shape: Shape::LowPass,
+                })),
+                Model::Btr15,
+                Some(Value::Firmware(1, 34))
+            ),
+            Err(Error::InvalidValue)
+        );
+        assert!(
+            request(
+                Field::Band(0),
+                Some(Value::Band(Band {
+                    hz: 1000,
+                    gain: 0,
+                    q: 100,
+                    shape: Shape::LowPass,
+                })),
+                Model::Btr13,
+                None
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn path_encoding_is_lossless_and_rejects_nul() {
         let raw = [0xff, b'/', b'x'];
         assert_eq!(decode_path(&encode_path(&raw)).unwrap().to_bytes(), raw);
@@ -813,3 +1049,6 @@ mod tests {
         assert!(decode_path("ff0").is_none());
     }
 }
+
+#[cfg(test)]
+mod recovery;

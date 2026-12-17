@@ -62,9 +62,13 @@ These are the routes implemented in the app. For results on specific hardware, s
 
 For a scan, choose **Connect** next to the correct result. Matching names do not prove that two results are the same device. **Device** becomes available after a successful read. Check the connection, preset and any reported firmware before editing. **Refresh** reads settings again and may discard a draft. **Disconnect** returns to offline editing.
 
+Reading a BTR13, BTR15 or BTR7 curve over Bluetooth Classic takes up to ten extra preset checks. Leave the preset unchanged until the read finishes. If pasmo detects an extra band reply, it disconnects instead of using a partial curve. Reconnect and check the settings before editing. If confirmation was lost, do not repeat the write.
+
 On macOS, the first Bluetooth LE scan may time out while the permission prompt is open. If you grant access, select **Bluetooth LE** again to start a new scan. You do not need to restart pasmo.
 
 On BTR17 you can connect by USB or Bluetooth LE alone. To use both, connect one way, scan the other way and choose **Same unit · link for this session** only if you know both results belong to the same physical unit. Use **Switch connection** to change the active route or **Unlink** to drop the second one. If the presets disagree, editing stops. Linking does not persist after disconnect.
+
+When you connect or link BTR17 over USB, a missing firmware reply can delay connection. After 1.8 seconds pasmo can open the selected USB device once more and read all settings again. It then uses the USB descriptor version, if available, until you disconnect. With an unknown version or XMOS below 1.34, band gain starts at −12 dB instead of −24 dB. The preamp stays within ±12 dB. A timeout during later use ends the USB connection instead.
 
 When both connections are linked, apply a change **once** on the active connection. Wait for **Verified by readback**. To check the result through the other connection, choose **Switch connection** and compare the preset and values. Do not apply the same change again.
 
@@ -85,7 +89,7 @@ On the tested BTR17, **EQ OFF** on the device screen stopped EQ reads even thoug
 **Pause playback before changing a preset, toggling EQ, adjusting volume or applying edits.** A device control can change the sound immediately. The draft controls in **Equalizer** work differently:
 
 1. On a BTR device, choose a user preset in **Device**. Factory presets and Bypass protect the curve from edits.
-2. Select a band by number. Drag its point for frequency and gain, or enter values in the fields. Q controls bandwidth. A comma or period works as the decimal separator. `*` marks a changed band and `!` marks invalid input. Switching bands keeps the invalid text. Correct it using the range and step shown below the field, or choose **Cancel band**.
+2. Select a band by number. Drag its point for frequency and gain, or enter values in the fields. Q controls bandwidth. Choose the filter type with the buttons. BTR13 offers peak, low shelf, high shelf, band pass, low pass, high pass and all pass; other supported models offer peak and shelves. The graph uses Q and ignores gain for the four pass filters, and Equalizer APO text omits gain for them. A comma or period works as the decimal separator. `*` marks a changed band and `!` marks invalid input. Switching bands keeps the invalid text. Correct it using the range and step shown below the field, or choose **Cancel band**.
 3. Compare the solid draft with the dashed curve (**Applied** offline, **Confirmed** on hardware). The values next to the buttons include the baseline filter type. For invalid input, the graph keeps the last valid value and lists it below the plot, even if you select another band. This is a calculation at 48 kHz, not a measurement. Releasing a point does not send anything.
 4. Choose **Apply band** for the selected band or **Cancel band** to restore its confirmed values. The preamp has separate apply and cancel buttons where available.
 5. On hardware, wait for **Verified by readback** before making the next change. This confirms the current value, not persistence after power loss.
@@ -93,6 +97,8 @@ On the tested BTR17, **EQ OFF** on the device screen stopped EQ reads even thoug
 The graph's screen reader summary gives the frequency and gain ranges, identifies the curves and lists changed bands and preamp changes. Use the numbered band buttons and fields to inspect or edit individual values.
 
 The available controls depend on the route and firmware. A K17 LAN edit sends all 31 bands of the active preset, even when only one band changed. Avoid simultaneous edits from another controller.
+
+On K17 Serial, choose **Save to device** in **Device** after editing a user preset (**User 1**–**User 10**, serial slot IDs 7–16). Keep the preset selected. pasmo discards queued replies before saving. **Saved to device** means an acknowledgement arrived in time, not that the settings will survive a power cycle. A delayed reply still in transit can look identical. If confirmation is lost, reconnect and inspect the preset without repeating the save. **Disconnect** sends the disconnect command on a healthy connection.
 
 ### If a write fails
 
@@ -107,13 +113,13 @@ The available controls depend on the route and firmware. A K17 LAN edit sends al
 On macOS, the **File** menu opens the same import and export dialogs from any tab and takes you to **Profiles**. Each export command names its source. If no profile is available, import or preview one first.
 
 - **Save profile** stores a local copy. Its confirmation clears when you edit the name or change the source. Names can use up to 256 UTF-8 bytes. If that name already holds a different curve, review the name and choose **Confirm overwrite** or **Cancel**. To remove a local copy, choose **Delete…**, check the name and choose **Confirm delete** or **Cancel**. Neither action changes the device.
-- **Import** opens a preview of a UTF-8 Equalizer APO parametric text file or a FiiO Control 0.0.1 XML file with a compatible EQ layout, up to 1 MiB and 128 bands. Text files use decimal points, a `Preamp:` line and consecutively numbered `ON` filters (`PK`, `LSC`, `HSC`).
+- **Import** opens a preview of a UTF-8 Equalizer APO parametric text file or a FiiO Control 0.0.1 XML file with a compatible EQ layout, up to 1 MiB and 128 bands. Text files use decimal points, a `Preamp:` line and consecutively numbered `ON` filters (`PK`, `LSC`, `HSC`, `BP`, `LP`, `HP`, `AP`; `BPQ`, `LPQ`, `HPQ` and `APQ` are accepted as input aliases).
 - FiiO DSP 1.0 files with the K17/K19 31-band layout do not open a curve preview. The code units are not confirmed and the file does not give a preamp value. This does not establish support for any hardware export.
 - After import, check the file name above the differences. **Close preview** or **Escape** in Profiles closes a file, local or online preview without changing your draft. Save and Export return to the applied or confirmed settings. If a confirmation is open, **Escape** cancels it first. Press **Escape** again to close the preview.
 - Import errors, export errors and export confirmations stay visible at the top of **Profiles** as you scroll. If another import fails, the error identifies the preview still in use. Changing the source clears the previous export confirmation.
 - **Export source XML** writes the original Control document from the active preview or from the curve loaded into the offline editor in this session. With no applied edits it writes identical bytes. After applying edits it changes only those fields, by band index. It keeps the model, version, XML name, description and unrelated data. It refuses to round values or discard ambiguous source markup.
 - To name a copy differently, enter **New XML name** and choose **Export XML with new name**. The limit is 256 UTF-8 bytes for the new name; pasmo does not shorten the source name. The library's **Name** field does not rename a source XML document.
-- **Export new XML** creates a BTR17-style Control file when the selected curve has no source document. **Export text** converts the selected curve to Equalizer APO and does not carry XML metadata. **Save profile** stores only the name and curve in the library; opening that saved profile does not restore the XML document.
+- **Export new XML** creates a BTR17-style Control file when the selected curve has no source document, or a BTR13 file when the curve contains band-pass, low-pass, high-pass or all-pass filters. **Export text** converts the selected curve to Equalizer APO and does not carry XML metadata. **Save profile** stores only the name and curve in the library; opening that saved profile does not restore the XML document.
 - **AutoEq** downloads the index from GitHub and filters it locally. Preview downloads the selected file. **Community** sends the query to FiiO. Leave it empty to browse.
 - **Preview** compares the applied or confirmed settings with the profile, not with your draft. In the online catalog, differences appear under the selected result. **Close preview**, a new search, a page change or switching catalogs closes that online preview.
 - Offline, choose **Load into editor**. To reach it by keyboard after clicking **Preview**, wait for the differences to appear. Press **Tab** twice for a saved profile (past **Delete…**) or once for a catalog result, then press **Enter**.
