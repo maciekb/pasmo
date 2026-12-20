@@ -33,7 +33,7 @@ tokio = { workspace = true, features = ["test-util"] }
 bluer = { version = "0.17", features = ["bluetoothd", "rfcomm"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Devices_Bluetooth"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Devices_Bluetooth"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

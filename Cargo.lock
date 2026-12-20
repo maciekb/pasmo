@@ -5585,7 +5585,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "uuid",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
