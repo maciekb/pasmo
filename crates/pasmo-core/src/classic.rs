@@ -371,13 +371,7 @@ impl Link for ClassicLink {
                 .checked_band(index)
                 .await
                 .map(|band| band.0)
-                .map_err(|error| {
-                    if self.poisoned {
-                        crate::Failure::retired(error)
-                    } else {
-                        error.into()
-                    }
-                });
+                .map_err(|error| crate::Failure::from_link(error, self.poisoned));
         }
         let slot = if field == Field::Preamp {
             Some(self.legacy_slot().await?)
@@ -396,17 +390,17 @@ impl Link for ClassicLink {
         field: Field,
         value: Value,
         preset: Option<i32>,
-    ) -> Result<(), Error> {
+    ) -> crate::Exchange<()> {
         if let (Field::Band(_), Value::Band(band)) = (field, value)
             && !self.model.supports_shape(band.shape)
         {
-            return Err(Error::InvalidValue);
+            return Err(Error::InvalidValue.into());
         }
         if self.model == Model::Btr17 {
             if let (Field::Band(_), Value::Band(b)) = (field, value)
                 && b.gain < -120
             {
-                return Err(Error::InvalidValue);
+                return Err(Error::InvalidValue.into());
             }
             if let (Field::Volume, Value::Number(n)) = (field, value) {
                 let scale = self.gaia_scalar([0x02, 0x0b, 0x01]).await?;
@@ -414,13 +408,13 @@ impl Link for ClassicLink {
                 let maximum = match scale {
                     0 => 60,
                     1 => 120,
-                    _ => return Err(Error::InvalidReply),
+                    _ => return Err(Error::InvalidReply.into()),
                 };
                 if !(20..=maximum).contains(&limit) {
-                    return Err(Error::InvalidReply);
+                    return Err(Error::InvalidReply.into());
                 }
                 if !(0..=limit).contains(&n) {
-                    return Err(Error::InvalidValue);
+                    return Err(Error::InvalidValue.into());
                 }
             }
             self.gaia(field, Some(value)).await?;

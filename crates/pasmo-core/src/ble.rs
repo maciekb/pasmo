@@ -466,15 +466,14 @@ fn eh_band(data: &[u8], index: u8) -> Result<crate::Band, Error> {
     gaia::decode_band(&data[start..start + 7])
 }
 
-#[async_trait::async_trait]
-impl Link for BleLink {
-    async fn read_exchange(&mut self, field: Field) -> crate::Exchange<Value> {
+impl BleLink {
+    async fn read_field(&mut self, field: Field) -> Result<Value, Error> {
         if self.model == Model::Eh11 {
             let value = self.read_eh(field).await?;
             if let Value::Band(band) = value
                 && !self.model.supports_shape(band.shape)
             {
-                return Err(Error::InvalidReply.into());
+                return Err(Error::InvalidReply);
             }
             return Ok(value);
         }
@@ -482,7 +481,7 @@ impl Link for BleLink {
         if let Value::Band(band) = value
             && !self.model.supports_shape(band.shape)
         {
-            return Err(Error::InvalidReply.into());
+            return Err(Error::InvalidReply);
         }
         if let (Field::Firmware, Value::Firmware(major, minor)) = (field, value) {
             self.firmware = Some((major, minor));
@@ -490,7 +489,7 @@ impl Link for BleLink {
         Ok(value)
     }
 
-    async fn write(&mut self, field: Field, value: Value, _: Option<i32>) -> Result<(), Error> {
+    async fn write_field(&mut self, field: Field, value: Value) -> Result<(), Error> {
         if self.model == Model::Eh11 {
             let (Field::Band(index), Value::Band(band)) = (field, value) else {
                 return Err(Error::Unsupported);
@@ -536,7 +535,20 @@ impl Link for BleLink {
         }
         self.gaia_exchange(field, Some(value)).await.map(|_| ())
     }
+}
 
+#[async_trait::async_trait]
+impl Link for BleLink {
+    async fn read_exchange(&mut self, field: Field) -> crate::Exchange<Value> {
+        self.read_field(field)
+            .await
+            .map_err(|error| crate::Failure::from_link(error, self.poisoned))
+    }
+    async fn write(&mut self, field: Field, value: Value, _: Option<i32>) -> crate::Exchange<()> {
+        self.write_field(field, value)
+            .await
+            .map_err(|error| crate::Failure::from_link(error, self.poisoned))
+    }
     async fn close(&mut self) {
         self.poisoned = true;
         let _ = timeout(IO_TIMEOUT, self.peripheral.disconnect()).await;

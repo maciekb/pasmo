@@ -39,7 +39,9 @@ For a hardware edit, `Session`:
 
 ## Exchange results
 
-A `Link` read returns either a value on a usable link or a `Failure` carrying both the public diagnostic and a private `Disposition`. `Session` uses the disposition to keep or retire that route. For example, `Stale` from a moving preset permits another read, but `Stale` from a cancelled USB worker does not. Only the USB reply deadline can supply the token for the initial firmware recovery below. It does not authorize reopening until the worker has joined. Classic V1.2 keeps a band local until both slot checks finish.
+A `Link` read or field write returns either success on a usable link or a `Failure` carrying both the public diagnostic and a private `Disposition`. `Session` uses the disposition to keep or retire that route. For example, `Stale` from a moving preset permits another read, but `Stale` from a cancelled USB worker does not. Only the USB reply deadline can supply the token for the initial firmware recovery below. It does not authorize reopening until the worker has joined. Classic V1.2 keeps a band local until both slot checks finish.
+
+An input overflow before a USB write retires the handle without sending the edit. A local refusal on a healthy link does not retire it, but a failed BLE or LAN transport can return the same diagnostic with a retirement decision. Losing either linked peer during an edit removes that peer without discarding already verified fields. A fallback stays locked until a successful refresh.
 
 K17 Serial save has a separate result: not sent (with the preparation failure), unconfirmed (retire the port), or a protocol acknowledgement. The acknowledgement says nothing about persistence after power loss. Ordinary field writes still require the session's independent readback and preset checks. Protocols do not share framing, queues or clocks.
 

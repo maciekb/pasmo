@@ -212,6 +212,14 @@ impl Failure {
         link: Disposition::Keep,
     };
 
+    fn from_link(error: Error, unusable: bool) -> Self {
+        if unusable {
+            Self::retired(error)
+        } else {
+            error.into()
+        }
+    }
+
     fn retired(error: Error) -> Self {
         Self {
             error,
@@ -254,8 +262,7 @@ trait Link: Send {
     }
     /// Adapters that address a slot or reread it internally must use the
     /// checked target, never a new slot discovered during the transaction.
-    async fn write(&mut self, field: Field, value: Value, preset: Option<i32>)
-    -> Result<(), Error>;
+    async fn write(&mut self, field: Field, value: Value, preset: Option<i32>) -> Exchange<()>;
     /// Once transmission is possible, losing the worker is an unconfirmed save.
     async fn save(&mut self, _preset: i32) -> Result<k17::SaveAck, SaveFailure> {
         Err(SaveFailure::NotSent(Error::Unsupported.into()))

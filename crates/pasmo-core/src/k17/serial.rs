@@ -102,7 +102,7 @@ impl Link for Serial {
         field: Field,
         value: Value,
         preset: Option<i32>,
-    ) -> Result<(), Error> {
+    ) -> crate::Exchange<()> {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(Command::Write(field, value, preset, tx))

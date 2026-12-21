@@ -675,11 +675,8 @@ impl Link for UsbLink {
             .await?
             .ok_or_else(|| Error::InvalidReply.into())
     }
-    async fn write(&mut self, field: Field, value: Value, _: Option<i32>) -> Result<(), Error> {
-        self.transaction(field, Some(value))
-            .await
-            .map(|_| ())
-            .map_err(|failure| failure.error)
+    async fn write(&mut self, field: Field, value: Value, _: Option<i32>) -> Exchange<()> {
+        self.transaction(field, Some(value)).await.map(|_| ())
     }
     async fn retire_firmware_timeout(&mut self, _: FirmwareDeadline) -> bool {
         // A cancelled operation or a worker timeout is not a HID reply timeout.
@@ -795,7 +792,7 @@ mod tests {
         assert_eq!(
             link.write(Field::Preamp, Value::Number(-10), Some(160))
                 .await,
-            Err(Error::Stale)
+            Err(Failure::retired(Error::Stale))
         );
         assert!(matches!(
             receiver.try_recv(),

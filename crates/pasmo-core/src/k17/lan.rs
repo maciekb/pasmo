@@ -194,24 +194,22 @@ impl Lan {
         }
         Ok((current as i32, max as i32))
     }
-}
-#[async_trait::async_trait]
-impl Link for Lan {
-    async fn read_exchange(&mut self, field: Field) -> crate::Exchange<Value> {
+
+    async fn read_field(&mut self, field: Field) -> Result<Value, Error> {
         match field {
             Field::Preset => Ok(Value::Number(i32::from(self.preset().await?))),
             Field::Volume => Ok(Value::Number(self.volume().await?.0)),
             Field::Input => {
                 let n = self.number(b"0607000c0000", b"a607").await?;
                 if !(1..=8).contains(&n) {
-                    return Err(Error::InvalidReply.into());
+                    return Err(Error::InvalidReply);
                 }
                 Ok(Value::Number(i32::from(n)))
             }
             Field::Band(i) if i < 31 => {
                 if self.bank.is_none() {
                     if self.preset().await? == 0xff {
-                        return Err(Error::Unsupported.into());
+                        return Err(Error::Unsupported);
                     }
                     self.bank = Some(self.read_bank().await?);
                 }
@@ -220,10 +218,10 @@ impl Link for Lan {
                     &bank[usize::from(i) * 14..usize::from(i) * 14 + 14],
                 )?))
             }
-            _ => Err(Error::Unsupported.into()),
+            _ => Err(Error::Unsupported),
         }
     }
-    async fn write(
+    async fn write_field(
         &mut self,
         field: Field,
         value: Value,
@@ -252,12 +250,7 @@ impl Link for Lan {
                 Ok(())
             }
             (Field::Input, Value::Number(n)) if (1..=8).contains(&n) => {
-                if self
-                    .read_exchange(Field::Input)
-                    .await
-                    .map_err(|failure| failure.error)?
-                    == Value::Number(n)
-                {
+                if self.read_field(Field::Input).await? == Value::Number(n) {
                     return Ok(());
                 }
                 let cmd = format!("0657000c{n:04X}");
@@ -297,6 +290,25 @@ impl Link for Lan {
             }
             _ => Err(Error::Unsupported),
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl Link for Lan {
+    async fn read_exchange(&mut self, field: Field) -> crate::Exchange<Value> {
+        self.read_field(field)
+            .await
+            .map_err(|error| crate::Failure::from_link(error, self.failed))
+    }
+    async fn write(
+        &mut self,
+        field: Field,
+        value: Value,
+        preset: Option<i32>,
+    ) -> crate::Exchange<()> {
+        self.write_field(field, value, preset)
+            .await
+            .map_err(|error| crate::Failure::from_link(error, self.failed))
     }
 }
 

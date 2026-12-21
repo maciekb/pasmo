@@ -348,12 +348,16 @@ impl Connection {
         {
             Ok(()) => (),
             Err(
-                e @ (Error::Rejected
-                | Error::InvalidValue
-                | Error::Denied
-                | Error::Unsupported
-                | Error::Stale),
-            ) => return Err(e.into()),
+                failure @ Failure {
+                    error:
+                        Error::Rejected
+                        | Error::InvalidValue
+                        | Error::Denied
+                        | Error::Unsupported
+                        | Error::Stale,
+                    ..
+                },
+            ) => return Err(failure),
             Err(_) => return Err(Error::UnknownOutcome.into()),
         }
         let actual = self
@@ -551,6 +555,7 @@ impl Session {
                 }
                 // A linked fallback can be read, but never receives a replay.
                 self.active = self.paired.take();
+                self.blocked = true;
             }
             if !self.verified.is_empty()
                 || !writing
@@ -612,13 +617,7 @@ impl Session {
     }
 
     async fn peer_conflict(&mut self, failure: Failure) -> Failure {
-        // A changed preset is recoverable on the same link, a fenced USB handle is not.
-        if failure.link != Disposition::Keep
-            && self
-                .paired
-                .as_ref()
-                .is_some_and(|p| p.data.endpoint.route == Route::Usb)
-        {
+        if failure.link != Disposition::Keep {
             self.unlink().await;
         }
         Error::Conflict.into()
