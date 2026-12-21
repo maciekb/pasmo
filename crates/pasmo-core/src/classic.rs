@@ -75,7 +75,18 @@ struct ClassicLink {
     bank_preset: Option<i32>,
 }
 
+struct CheckedBand(Value);
+
 impl ClassicLink {
+    async fn checked_band(&mut self, index: u8) -> Result<CheckedBand, Error> {
+        let slot = self.legacy_slot().await?;
+        let value = self.legacy(Field::Band(index), None, Some(slot)).await?;
+        if self.legacy_slot().await? != slot {
+            return Err(Error::Stale);
+        }
+        Ok(CheckedBand(value))
+    }
+
     async fn exchange<F>(&mut self, request: &[u8], check: F) -> Result<Value, Error>
     where
         F: Fn(&[u8]) -> Result<Option<Value>, Error>,
@@ -351,11 +362,24 @@ fn legacy_band(data: &[u8]) -> Result<Band, Error> {
 
 #[async_trait::async_trait]
 impl Link for ClassicLink {
-    async fn read(&mut self, field: Field) -> Result<Value, Error> {
+    async fn read_exchange(&mut self, field: Field) -> crate::Exchange<Value> {
         if self.model == Model::Btr17 {
-            return self.gaia(field, None).await;
+            return Ok(self.gaia(field, None).await?);
         }
-        let slot = if matches!(field, Field::Band(_) | Field::Preamp) {
+        if let Field::Band(index) = field {
+            return self
+                .checked_band(index)
+                .await
+                .map(|band| band.0)
+                .map_err(|error| {
+                    if self.poisoned {
+                        crate::Failure::retired(error)
+                    } else {
+                        error.into()
+                    }
+                });
+        }
+        let slot = if field == Field::Preamp {
             Some(self.legacy_slot().await?)
         } else {
             None
@@ -363,9 +387,6 @@ impl Link for ClassicLink {
         let value = self.legacy(field, None, slot).await?;
         if let (Field::Preset, Value::Number(preset)) = (field, value) {
             self.bank_preset = Some(preset);
-        }
-        if matches!(field, Field::Band(_)) && Some(self.legacy_slot().await?) != slot {
-            return Err(Error::Stale);
         }
         Ok(value)
     }

@@ -37,6 +37,12 @@ For a hardware edit, `Session`:
 
 `Command::Replace` validates the complete ten-band BTR17 profile before processing the preamp and bands in order. `Session::verified()` reports completed fields if a later step fails. A lost confirmation can leave a change on the device. Never retry automatically, roll back blindly or replay through a linked connection. See the [failure recovery instructions](user-guide.md#if-a-write-fails).
 
+## Exchange results
+
+A `Link` read returns either a value on a usable link or a `Failure` carrying both the public diagnostic and a private `Disposition`. `Session` uses the disposition to keep or retire that route. For example, `Stale` from a moving preset permits another read, but `Stale` from a cancelled USB worker does not. Only the USB reply deadline can supply the token for the initial firmware recovery below. It does not authorize reopening until the worker has joined. Classic V1.2 keeps a band local until both slot checks finish.
+
+K17 Serial save has a separate result: not sent (with the preparation failure), unconfirmed (retire the port), or a protocol acknowledgement. The acknowledgement says nothing about persistence after power loss. Ordinary field writes still require the session's independent readback and preset checks. Protocols do not share framing, queues or clocks.
+
 ## Device-specific constraints
 
 - [USB HID](../crates/pasmo-core/src/usb.rs) uses a dedicated blocking worker per connection. On macOS, discovery and opening devices share a separate process-lifetime thread. The system HID manager uses the run loop of the thread that first initialized it, even after the last device disconnects. Discovery checks the input and output collection for report 7. HID requests start sequence at zero and increment per frame. Some BTR17 replies have zero sequence and CRC fields. Match the command, length and payload, including the band index. A reply must arrive before the 1.8 s deadline, including when a blocking read returns late. A timeout or terminal frame error fences the handle. The separate 5 s worker timeout cancels the link.

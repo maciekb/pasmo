@@ -257,7 +257,9 @@ pub(crate) async fn open(endpoint: &Endpoint) -> Result<Box<dyn Link>, Error> {
             if name != b"\xff\x09FIIO EH11\xff" {
                 return Err(Error::InvalidReply);
             }
-            link.read(Field::Eq).await?;
+            link.read_exchange(Field::Eq)
+                .await
+                .map_err(|failure| failure.error)?;
         }
         Ok(Box::new(link) as Box<dyn Link>)
     })
@@ -466,13 +468,13 @@ fn eh_band(data: &[u8], index: u8) -> Result<crate::Band, Error> {
 
 #[async_trait::async_trait]
 impl Link for BleLink {
-    async fn read(&mut self, field: Field) -> Result<Value, Error> {
+    async fn read_exchange(&mut self, field: Field) -> crate::Exchange<Value> {
         if self.model == Model::Eh11 {
             let value = self.read_eh(field).await?;
             if let Value::Band(band) = value
                 && !self.model.supports_shape(band.shape)
             {
-                return Err(Error::InvalidReply);
+                return Err(Error::InvalidReply.into());
             }
             return Ok(value);
         }
@@ -480,7 +482,7 @@ impl Link for BleLink {
         if let Value::Band(band) = value
             && !self.model.supports_shape(band.shape)
         {
-            return Err(Error::InvalidReply);
+            return Err(Error::InvalidReply.into());
         }
         if let (Field::Firmware, Value::Firmware(major, minor)) = (field, value) {
             self.firmware = Some((major, minor));

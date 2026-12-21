@@ -21,12 +21,12 @@ struct Device {
 
 #[async_trait::async_trait]
 impl Link for Unit {
-    async fn read(&mut self, field: Field) -> Result<Value, Error> {
+    async fn read_exchange(&mut self, field: Field) -> crate::Exchange<Value> {
         let mut unit = self.0.lock().unwrap();
         if let Some((target, error)) = unit.read_error
             && target == field
         {
-            return Err(error);
+            return Err(error.into());
         }
         if unit
             .curve_ready
@@ -44,7 +44,10 @@ impl Link for Unit {
         if unit.change_preset_on == Some(field) {
             unit.values.insert(Field::Preset, Value::Number(161));
         }
-        unit.values.get(&field).copied().ok_or(Error::Unsupported)
+        unit.values
+            .get(&field)
+            .copied()
+            .ok_or_else(|| Error::Unsupported.into())
     }
 
     async fn write(&mut self, field: Field, value: Value, _: Option<i32>) -> Result<(), Error> {
@@ -62,13 +65,16 @@ impl Link for Unit {
         Ok(())
     }
 
-    async fn save(&mut self, preset: i32) -> Result<(), Error> {
+    async fn save(&mut self, preset: i32) -> Result<crate::k17::SaveAck, crate::SaveFailure> {
         let mut unit = self.0.lock().unwrap();
         if let Some(error) = unit.save_error {
-            return Err(error);
+            return Err(match error {
+                Error::UnknownOutcome => crate::SaveFailure::Unconfirmed,
+                _ => crate::SaveFailure::NotSent(error.into()),
+            });
         }
         unit.saves.push(preset);
-        Ok(())
+        Ok(crate::k17::SaveAck::fixture())
     }
 }
 
