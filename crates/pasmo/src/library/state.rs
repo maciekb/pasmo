@@ -97,6 +97,11 @@ impl PreviewState {
         self.generation
     }
 
+    pub fn finish_import<E>(&mut self, imported: Result<Preview, E>) -> Result<(), E> {
+        self.transition(Event::Show(imported?));
+        Ok(())
+    }
+
     pub fn accepts(&self, generation: u64) -> bool {
         self.generation == generation
     }
@@ -258,9 +263,9 @@ mod tests {
                 let mut state = PreviewState::default();
                 state.transition(offline(true));
                 state.transition(Event::Enter { draft: true });
-                let original = Preview::import(CONTROL, Some("original.xml".into())).unwrap();
-                let mut source = original.control.clone().unwrap();
-                state.transition(Event::Show(original));
+                let original = Preview::import(CONTROL, Some("original.xml".into()));
+                let mut source = original.as_ref().unwrap().control.clone().unwrap();
+                state.finish_import(original).unwrap();
                 let mut stale = Vec::new();
                 for step in [first, second] {
                     let load = state.action();
@@ -281,7 +286,14 @@ mod tests {
                             let import = state.begin_request();
                             assert!(!state.accepts(late));
                             assert!(state.accepts(import));
-                            assert!(Preview::import(DSP, Some("k19.xml".into())).is_err());
+                            let rejected = Preview::import(DSP, Some("k19.xml".into()));
+                            assert!(matches!(
+                                state.finish_import(rejected),
+                                Err(pasmo_core::profiles::ImportError::Dsp)
+                            ));
+                            assert!(state.has_offline_draft());
+                            let active = state.preview().unwrap().control.as_ref().unwrap();
+                            assert!(Arc::ptr_eq(active, &source));
                         }
                         Scan | Close | AnotherFile => {
                             if matches!(step, Scan) {

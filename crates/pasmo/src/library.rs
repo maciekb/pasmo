@@ -333,6 +333,10 @@ impl Library {
 
     fn show_preview(&mut self, preview: Preview, cx: &mut Context<Self>) {
         self.state.transition(Event::Show(preview));
+        self.preview_shown(cx);
+    }
+
+    fn preview_shown(&mut self, cx: &mut Context<Self>) {
         self.busy = false;
         self.xml_name = None;
         self.catalog_message = None;
@@ -617,34 +621,28 @@ impl Library {
                 if !this.state.accepts(generation) {
                     return;
                 }
-                match result {
+                let imported = match result {
                     Ok(Ok(Some(paths))) => {
-                        if let Some(path) = paths.first() {
-                            match read_through_limit(path, MAX_FILE)
-                                .map_err(|_| Message::ImportFailed(
-                                    "Import failed. Check that the selected file is readable.",
-                                    "Import nie powiódł się. Sprawdź, czy można odczytać wybrany plik.",
-                                ))
-                                .and_then(|bytes| {
-                                    let file = path.file_name().map(|name| name.to_string_lossy().into_owned());
-                                    Preview::import(&bytes, file).map_err(Message::ImportFormat)
-                                })
-                            {
-                                Ok(preview) => {
-                                    this.message = None;
-                                    this.show_preview(preview, cx);
-                                }
-                                Err(message) => this.message = Some(message),
-                            }
-                        }
+                        let Some(path) = paths.first() else { return };
+                        read_through_limit(path, MAX_FILE)
+                            .map_err(|_| Message::ImportFailed(
+                                "Import failed. Check that the selected file is readable.",
+                                "Import nie powiódł się. Sprawdź, czy można odczytać wybrany plik.",
+                            ))
+                            .and_then(|bytes| {
+                                let file = path.file_name().map(|name| name.to_string_lossy().into_owned());
+                                Preview::import(&bytes, file).map_err(Message::ImportFormat)
+                            })
                     }
-                    Ok(Ok(None)) => {}
-                    Ok(Err(_)) | Err(_) => {
-                        this.message = Some(Message::ImportFailed(
-                            "Import failed. Reopen the file picker and choose a profile.",
-                            "Import nie powiódł się. Otwórz ponownie okno wyboru pliku i wybierz profil.",
-                        ));
-                    }
+                    Ok(Ok(None)) => return,
+                    Ok(Err(_)) | Err(_) => Err(Message::ImportFailed(
+                        "Import failed. Reopen the file picker and choose a profile.",
+                        "Import nie powiódł się. Otwórz ponownie okno wyboru pliku i wybierz profil.",
+                    )),
+                };
+                this.message = this.state.finish_import(imported).err();
+                if this.message.is_none() {
+                    return this.preview_shown(cx);
                 }
                 cx.notify();
             });
