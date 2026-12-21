@@ -7,8 +7,8 @@ use quick_xml::{
     name::ResolveResult,
 };
 
-use super::{ImportError, ImportedProfile, MAX_FILE, kind, shape};
-use crate::{Band, Profile};
+use super::{ImportError, ImportedProfile, MAX_FILE, kind};
+use crate::{Band, Profile, Shape};
 
 #[derive(Debug)]
 pub struct ControlDocument {
@@ -545,6 +545,22 @@ fn ordered_bands(list: &Element, limits: Range<usize>) -> Result<Vec<&Element>> 
         .collect()
 }
 
+fn control_shape(s: &str) -> Result<Shape> {
+    if let [digit @ b'0'..=b'6'] = s.as_bytes() {
+        return Shape::from_code(digit - b'0').context("unsupported filter type");
+    }
+    match s {
+        "PK" => Ok(Shape::Peak),
+        "LSC" | "LS" | "LSQ" => Ok(Shape::LowShelf),
+        "HSC" | "HS" | "HSQ" => Ok(Shape::HighShelf),
+        "BP" | "BPQ" => Ok(Shape::BandPass),
+        "LP" | "LPQ" => Ok(Shape::LowPass),
+        "HP" | "HPQ" => Ok(Shape::HighPass),
+        "AP" | "APQ" => Ok(Shape::AllPass),
+        _ => bail!("unsupported filter type"),
+    }
+}
+
 fn control(input: &str, root: &Element) -> Result<ImportedProfile> {
     let fields = root.fields(&["module", "styleName", "description"], &[])?;
     let [module, name, description] = fields[..] else {
@@ -568,7 +584,7 @@ fn control(input: &str, root: &Element) -> Result<ImportedProfile> {
         let quality = number::<u16>(q, 2)?;
         ensure!(quality > 0, ImportError::XmlNumber);
         bands.push(Band {
-            shape: shape(kind.scalar()?.trim_matches(xml_space))?,
+            shape: control_shape(kind.scalar()?.trim_matches(xml_space))?,
             hz,
             gain: number(gain, 1)?,
             q: quality,

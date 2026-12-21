@@ -58,15 +58,18 @@ fn q(s: &str) -> Result<u16> {
     ensure!(n > 0, "Q must be positive");
     Ok(n)
 }
-fn shape(s: &str) -> Result<Shape> {
+fn apo_shape(s: &str) -> Result<Shape> {
+    if let [digit @ b'0'..=b'6'] = s.as_bytes() {
+        return Shape::from_code(digit - b'0').context("unsupported filter type");
+    }
     match s {
-        "PK" | "0" => Ok(Shape::Peak),
-        "LSC" | "LS" | "LSQ" | "1" => Ok(Shape::LowShelf),
-        "HSC" | "HS" | "HSQ" | "2" => Ok(Shape::HighShelf),
-        "BP" | "BPQ" | "3" => Ok(Shape::BandPass),
-        "LP" | "LPQ" | "4" => Ok(Shape::LowPass),
-        "HP" | "HPQ" | "5" => Ok(Shape::HighPass),
-        "AP" | "APQ" | "6" => Ok(Shape::AllPass),
+        "PK" => Ok(Shape::Peak),
+        "LSC" | "LS" | "LSQ" => Ok(Shape::LowShelf),
+        "HSC" | "HS" | "HSQ" => Ok(Shape::HighShelf),
+        "BP" | "BPQ" => Ok(Shape::BandPass),
+        "LP" | "LPQ" => Ok(Shape::LowPass),
+        "HP" | "HPQ" => Ok(Shape::HighPass),
+        "AP" | "APQ" => Ok(Shape::AllPass),
         _ => bail!("unsupported filter type"),
     }
 }
@@ -156,7 +159,7 @@ fn parse_text(s: &str) -> Result<Profile> {
                 t.len() >= 8 && t[0] == "Filter" && t[2] == "ON" && t[4] == "Fc" && t[6] == "Hz",
                 "invalid filter"
             );
-            let filter_shape = shape(t[3])?;
+            let filter_shape = apo_shape(t[3])?;
             let rest = &t[7..];
             let (filter_gain, quality) = match rest {
                 ["Gain", value, "dB", "Q", q] => (gain(value)?, *q),
@@ -406,6 +409,13 @@ fn community_response(outer: &Value, key: &str) -> Result<Value> {
     Ok(serde_json::from_slice(&plain)?)
 }
 
+fn community_shape(value: &Value) -> Option<Shape> {
+    match value.as_u64()? {
+        code @ 0..=6 => Shape::from_code(code as u8),
+        _ => None,
+    }
+}
+
 fn community_entry(v: &Value) -> Option<Entry> {
     let name = v["styleName"].as_str()?.trim();
     if name.is_empty() || name.len() > 1024 {
@@ -436,7 +446,7 @@ fn community_entry(v: &Value) -> Option<Entry> {
             hz: freq,
             gain: gain(&g.to_string()).ok()?,
             q: q(&quality.to_string()).ok()?,
-            shape: shape(&b["filterType"].as_u64()?.to_string()).ok()?,
+            shape: community_shape(&b["filterType"])?,
         });
     }
     let bands = slots.into_iter().collect::<Option<Vec<_>>>()?;
@@ -616,10 +626,10 @@ mod tests {
         let embedded = PublicKey::from_public_key_pem(PUBLIC_KEY).unwrap();
         assert!(community_request(&fields, &embedded).is_ok());
     }
-    #[tokio::test]
-    async fn community_catalog_modes_preview_and_reject_bad_responses() {
+
+    fn community_record() -> Value {
         // Source and MIT license for the adapted AutoEq profile are in testdata/autoeq-license.txt.
-        let record = json!({
+        json!({
             "styleName": "HIFIMAN Edition XS", "masterGain": -4.8,
             "eqParamsJson": [
                 {"position":0,"frequency":105,"gain":5.8,"qValue":0.70,"filterType":1},
@@ -633,7 +643,116 @@ mod tests {
                 {"position":8,"frequency":111,"gain":0.4,"qValue":1.64,"filterType":0},
                 {"position":9,"frequency":927,"gain":-0.9,"qValue":6.00,"filterType":0}
             ]
-        });
+        })
+    }
+
+    const APO: &str = include_str!("testdata/edition-xs-apo.txt");
+    const CONTROL: &str = include_str!("testdata/edition-xs-control.xml");
+
+    fn control_with_type(token: &str) -> String {
+        CONTROL.replacen("name=\"type\">1<", &format!("name=\"type\">{token}<"), 1)
+    }
+
+    // Profile import contract: each source opts into its own spellings of the seven shapes.
+    #[test]
+    fn filter_inputs_preserve_shape_gain_and_export_style() {
+        use Shape::*;
+        let mut record = community_record();
+        for (code, shape, names, requires_gain) in [
+            (0, Peak, "PK", true),
+            (1, LowShelf, "LSC LS LSQ", true),
+            (2, HighShelf, "HSC HS HSQ", true),
+            (3, BandPass, "BP BPQ", false),
+            (4, LowPass, "LP LPQ", false),
+            (5, HighPass, "HP HPQ", false),
+            (6, AllPass, "AP APQ", false),
+        ] {
+            record["eqParamsJson"][0]["filterType"] = json!(code);
+            let Locator::Community(expected) = community_entry(&record).unwrap().locator else {
+                panic!("expected a local Community profile");
+            };
+            assert_eq!(expected.bands[0].shape, shape);
+            assert_eq!(expected.bands[0].gain, 58);
+            let fresh = xml(&expected, "Edition XS");
+            assert!(fresh.contains(&format!(
+                "<eq index=\"0\"><param name=\"type\">{code}</param>"
+            )));
+            assert_eq!(parse(fresh.as_bytes()).unwrap(), expected);
+
+            let digit = code.to_string();
+            for token in names.split_whitespace().chain([digit.as_str()]) {
+                record["eqParamsJson"][0]["filterType"] = json!(token);
+                assert!(community_entry(&record).is_none(), "{token}");
+
+                let apo = APO.replacen("LSC", token, 1);
+                let profile = parse(apo.as_bytes()).unwrap();
+                assert_eq!(profile, expected, "{token}");
+                let without_gain = apo.replacen("Gain 5.8 dB ", "", 1);
+                assert_eq!(
+                    parse(without_gain.as_bytes()).is_err(),
+                    requires_gain,
+                    "{token}"
+                );
+                let mut exported = profile.clone();
+                if !requires_gain {
+                    exported.bands[0].gain = 0;
+                }
+                assert_eq!(parse(text(&profile).as_bytes()).unwrap(), exported);
+
+                let source = control_with_type(token);
+                let imported = import(source.as_bytes()).unwrap();
+                assert_eq!(imported.profile, expected, "{token}");
+                let document = imported.control.unwrap();
+                assert_eq!(document.export(&expected, None).unwrap(), source.as_bytes());
+                let mut edited = imported.profile;
+                let (replacement, numeric, named) = if shape == Peak {
+                    (LowShelf, "1", "LSC")
+                } else {
+                    (Peak, "0", "PK")
+                };
+                edited.bands[0].shape = replacement;
+                let bytes = document.export(&edited, None).unwrap();
+                let spelling = if token == digit { numeric } else { named };
+                assert_eq!(bytes, control_with_type(spelling).as_bytes());
+                assert_eq!(parse(&bytes).unwrap(), edited);
+            }
+        }
+    }
+
+    // The file formats require exact tokens, while Community requires a JSON integer.
+    #[test]
+    fn filter_inputs_reject_unknown_and_coerced_codes() {
+        for token in ["PEQ", "pk", "7", "01", "+1", "1.0", "256"] {
+            let apo = APO.replacen("LSC", token, 1);
+            assert!(
+                matches!(import(apo.as_bytes()), Err(ImportError::Text(_))),
+                "{token}"
+            );
+            assert!(
+                matches!(
+                    import(control_with_type(token).as_bytes()),
+                    Err(ImportError::Xml(_))
+                ),
+                "{token}"
+            );
+        }
+        let mut record = community_record();
+        for invalid in [
+            json!(-1),
+            json!(1.0),
+            json!(1.5),
+            json!(7),
+            json!(256),
+            json!(u64::MAX),
+        ] {
+            record["eqParamsJson"][0]["filterType"] = invalid.clone();
+            assert!(community_entry(&record).is_none(), "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn community_catalog_modes_preview_and_reject_bad_responses() {
+        let record = community_record();
         let expected = Profile {
             preamp: -48,
             bands: vec![
