@@ -10,7 +10,8 @@ pasmo is one desktop process. The GPUI window owns presentation state. A Tokio r
 | Status messages rendered in the selected GUI language | [message.rs](../crates/pasmo/src/message.rs) |
 | Scanning, device controls and human-readable errors | [device.rs](../crates/pasmo/src/device.rs) |
 | PEQ graph, keyboard input and draft state | [editor.rs](../crates/pasmo/src/editor.rs) |
-| Local library, file dialogs, previews and replacement confirmation | [library.rs](../crates/pasmo/src/library.rs) |
+| Local library, file dialogs, focus and preview rendering | [library.rs](../crates/pasmo/src/library.rs) |
+| Preview transitions and load decisions | [state.rs](../crates/pasmo/src/library/state.rs) |
 | Single instance, settings, tray, native menus and login items | [platform.rs](../crates/pasmo/src/platform.rs) |
 | Build diagnostics, licenses and manual GitHub release checks | [about.rs](../crates/pasmo/src/about.rs) |
 | Device types, endpoints, transport interface and errors | [pasmo-core](../crates/pasmo-core/src/lib.rs) |
@@ -51,9 +52,11 @@ For a hardware edit, `Session`:
 
 The core represents frequency in whole Hz, gain and preamp in tenths of a dB, and Q in hundredths. The graph uses a logarithmic 20 Hz to 20 kHz axis and a 48 kHz response calculation. Keep rounding and route limits in the core even when the editor validates inputs.
 
-The library tracks a target revision and a generation for asynchronous requests. A changed target invalidates a preview and its confirmation. An old search result cannot replace a newer one. Import, preview and local persistence do not issue hardware commands. See [Profiles and privacy](user-guide.md#profiles-and-privacy) for the network boundary.
+`Desktop` supplies `PreviewState` with a target (applied profile and revision, hardware mode and Control document identity) separately from write availability. A change to either invalidates the preview, its confirmation and outstanding requests. Only a target change resets the draft flag: a scan can lock or unlock editing without changing the text. The library checks the request generation before accepting a catalog or file picker result.
 
-On entry to Profiles, the library checks for offline drafts, including invalid text. A preview compares against applied settings, not those drafts. Loading requires confirmation if it would discard a draft or replace an applied curve that is neither the initial flat curve nor in the local library. Reopening Profiles resets the confirmation.
+Each load button captures the current action and confirmation step. Showing another preview, reopening Profiles or cancelling retires the old action, even if the curve is identical. The view handles scrolling, focus and asynchronous work. Only a current load action can return a `Replace` event, and `Desktop` still checks pending work and the device revision before dispatch. Import, preview and local persistence do not issue hardware commands. See [Profiles and privacy](user-guide.md#profiles-and-privacy) for the network boundary.
+
+On entry to Profiles, the library checks for offline drafts, including invalid text. A preview compares against applied settings, not those drafts. Loading requires confirmation if it would discard a draft or replace an applied curve that is neither the initial flat curve nor in the local library.
 
 The file importer checks the XML root, module paths, parameters and indexed bands before returning a curve. The supported Control 0.0.1 layout maps exactly to the integer curve representation. The DSP 1.0 layout has flags, raw per-band codes and an Extended module; its recognition returns a refusal rather than a `Profile`. The importer does not fall back to another layout after an error.
 
