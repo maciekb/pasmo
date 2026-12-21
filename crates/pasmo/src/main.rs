@@ -365,9 +365,11 @@ impl Desktop {
             };
             library.configure(
                 self.language,
-                target,
-                control,
-                hardware,
+                library::Target {
+                    applied: target,
+                    control,
+                    hardware,
+                },
                 writable && !blocked,
                 cx,
             )

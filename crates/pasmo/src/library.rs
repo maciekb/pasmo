@@ -1,3 +1,10 @@
+mod state;
+
+pub(crate) use state::Target;
+#[cfg(test)]
+use state::needs_load_confirmation;
+use state::{Effect, Event, PreviewState};
+
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
@@ -32,18 +39,6 @@ static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 struct SavedProfile {
     name: String,
     profile: Profile,
-}
-
-fn needs_load_confirmation(
-    has_draft: bool,
-    current: &Profile,
-    preview: &Profile,
-    saved: &[SavedProfile],
-) -> bool {
-    has_draft
-        || (current != preview
-            && !saved.iter().any(|item| item.profile == *current)
-            && *current != Profile::flat())
 }
 
 fn library_path() -> anyhow::Result<PathBuf> {
@@ -135,6 +130,26 @@ struct Preview {
 }
 
 impl Preview {
+    fn new(profile: Profile) -> Self {
+        Self {
+            profile,
+            result: None,
+            local: None,
+            file: None,
+            control: None,
+            reveal: true,
+        }
+    }
+
+    fn import(bytes: &[u8], file: Option<String>) -> Result<Self, profiles::ImportError> {
+        let imported = profiles::import(bytes)?;
+        Ok(Self {
+            file,
+            control: imported.control.map(Arc::new),
+            ..Self::new(imported.profile)
+        })
+    }
+
     fn after_delete(mut self, removed: usize) -> Option<Self> {
         if let Some(index) = self.local {
             if index == removed {
@@ -189,25 +204,18 @@ impl PendingLocal {
 pub(crate) struct Library {
     runtime: tokio::runtime::Handle,
     language: Language,
-    target: Option<(u64, Profile)>,
-    target_control: Option<Arc<ControlDocument>>,
+    state: PreviewState,
     xml_name: Option<Entity<InputState>>,
-    hardware: bool,
-    writable: bool,
     name: Entity<InputState>,
     reveal_name: bool,
     query: Entity<InputState>,
     items: Vec<SavedProfile>,
-    preview: Option<Preview>,
-    has_offline_draft: bool,
-    confirm: bool,
     pending_local: Option<PendingLocal>,
     source: Source,
     page: u32,
     results: Vec<Entry>,
     catalog_message: Option<Message>,
     busy: bool,
-    generation: u64,
     message: Option<Message>,
     library_ok: bool,
 }
@@ -239,25 +247,18 @@ impl Library {
         Self {
             runtime,
             language: Language(false),
-            target: None,
-            target_control: None,
+            state: PreviewState::default(),
             xml_name: None,
-            hardware: false,
-            writable: false,
             name,
             reveal_name: false,
             query: cx.new(|cx| InputState::new(window, cx)),
             items: loaded.unwrap_or_default(),
-            preview: None,
-            has_offline_draft: false,
-            confirm: false,
             pending_local: None,
             source: Source::AutoEq,
             page: 1,
             results: Vec::new(),
             catalog_message: None,
             busy: false,
-            generation: 0,
             message: None,
             library_ok,
         }
@@ -266,57 +267,40 @@ impl Library {
     // Editing and previewing are separate pages. Never reuse consent after
     // leaving Profiles, even when only the editor's raw text changed.
     pub(super) fn enter(&mut self, has_offline_draft: bool, cx: &mut Context<Self>) {
-        self.has_offline_draft = has_offline_draft;
-        self.confirm = false;
+        self.state.transition(Event::Enter {
+            draft: has_offline_draft,
+        });
         cx.notify();
     }
 
     pub(crate) fn configure(
         &mut self,
         language: Language,
-        target: Option<(u64, Profile)>,
-        control: Option<Arc<ControlDocument>>,
-        hardware: bool,
+        target: Target,
         writable: bool,
         cx: &mut Context<Self>,
     ) {
-        let same_control = match (&self.target_control, &control) {
-            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
-            (None, None) => true,
-            _ => false,
-        };
-        let target_changed = self.target != target || !same_control || self.hardware != hardware;
-        // A scan changes writability without reloading the editor or its raw text.
-        if target_changed {
-            self.has_offline_draft = false;
-        }
-        if target_changed || self.writable != writable {
-            let keep_name = self.preview.is_none() && control.is_some() && same_control;
-            let name = if keep_name {
-                self.xml_name.take()
-            } else {
-                None
-            };
-            self.clear_preview();
-            self.xml_name = name;
-            self.generation = self.generation.wrapping_add(1);
+        if let Effect::Reset { keep_name } =
+            self.state.transition(Event::Configure { target, writable })
+        {
+            if !keep_name {
+                self.xml_name = None;
+            }
+            self.pending_local = None;
+            self.clear_source_feedback();
             self.busy = false;
         } else if self.language == language {
             return;
         }
         self.language = language;
-        self.target = target;
-        self.target_control = control;
-        self.hardware = hardware;
-        self.writable = writable;
         cx.notify();
     }
 
     pub(super) fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.confirm || self.pending_local.is_some() {
-            self.confirm = false;
+        if self.state.action().confirming || self.pending_local.is_some() {
+            self.state.transition(Event::Cancel);
             self.pending_local = None;
-        } else if self.preview.is_some() {
+        } else if self.state.preview().is_some() {
             self.clear_preview();
         } else {
             return false;
@@ -342,47 +326,40 @@ impl Library {
 
     pub(super) fn clear_preview(&mut self) {
         self.xml_name = None;
-        self.preview = None;
-        self.confirm = false;
+        self.state.transition(Event::Clear);
         self.pending_local = None;
         self.clear_source_feedback();
     }
 
-    fn show_preview(&mut self, profile: Profile, result: Option<usize>, cx: &mut Context<Self>) {
-        self.generation = self.generation.wrapping_add(1);
+    fn show_preview(&mut self, preview: Preview, cx: &mut Context<Self>) {
+        self.state.transition(Event::Show(preview));
+        self.preview_shown(cx);
+    }
+
+    fn preview_shown(&mut self, cx: &mut Context<Self>) {
         self.busy = false;
         self.xml_name = None;
-        self.preview = Some(Preview {
-            profile,
-            result,
-            local: None,
-            file: None,
-            control: None,
-            reveal: true,
-        });
         self.catalog_message = None;
-        self.confirm = false;
         self.pending_local = None;
         self.clear_source_feedback();
         cx.notify();
     }
 
     fn clear_results(&mut self) {
-        if self.preview.as_ref().is_some_and(|p| p.result.is_some()) {
+        if self.state.preview().is_some_and(|p| p.result.is_some()) {
             self.clear_preview();
         }
-        self.confirm = false;
         self.catalog_message = None;
         self.results.clear();
     }
 
     pub(super) fn export_source_label(&self) -> Option<&'static str> {
         let l = self.language;
-        if self.preview.is_some() {
+        if self.state.preview().is_some() {
             Some(l.tr("Preview", "Podgląd"))
-        } else if self.target.is_none() {
+        } else if self.state.target().applied.is_none() {
             None
-        } else if self.hardware {
+        } else if self.state.target().hardware {
             Some(l.tr("Confirmed settings", "Potwierdzone ustawienia"))
         } else {
             Some(l.tr("Applied settings", "Zastosowane ustawienia"))
@@ -390,9 +367,9 @@ impl Library {
     }
 
     pub(super) fn control_source(&self) -> Option<&ControlDocument> {
-        match &self.preview {
+        match self.state.preview() {
             Some(preview) => preview.control.as_deref(),
-            None => self.target_control.as_deref(),
+            None => self.state.target().control.as_deref(),
         }
     }
 
@@ -418,7 +395,7 @@ impl Library {
         if matches!(
             message,
             Message::ImportFailed(..) | Message::ImportFormat(..)
-        ) && let Some(preview) = &self.preview
+        ) && let Some(preview) = self.state.preview()
         {
             let active = preview
                 .file
@@ -436,10 +413,10 @@ impl Library {
     }
 
     fn export_profile(&self) -> Option<&Profile> {
-        self.preview
-            .as_ref()
+        self.state
+            .preview()
             .map(|p| &p.profile)
-            .or_else(|| self.target.as_ref().map(|(_, p)| p))
+            .or_else(|| self.state.target().applied.as_ref().map(|(_, p)| p))
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -463,7 +440,7 @@ impl Library {
                 old: old.clone(),
                 profile: profile.clone(),
             });
-            self.confirm = false;
+            self.state.transition(Event::Cancel);
             self.message = None;
             cx.notify();
             return;
@@ -486,7 +463,7 @@ impl Library {
                 "Biblioteka lokalna zmieniła się lub nie można jej odczytać. Uruchom aplikację ponownie przed zapisem lub usunięciem.",
             ));
             self.library_ok = false;
-            self.confirm = false;
+            self.state.transition(Event::Cancel);
             cx.notify();
             return;
         }
@@ -494,10 +471,7 @@ impl Library {
             Ok(()) => {
                 self.items = items;
                 if let LocalChange::Deleted(index) = change {
-                    self.preview = self.preview.take().and_then(|p| p.after_delete(index));
-                    if self.preview.is_none() {
-                        self.confirm = false;
-                    }
+                    self.state.transition(Event::Deleted(index));
                     Message::Text("Profile deleted.", "Profil usunięto.")
                 } else {
                     Message::ProfileSaved
@@ -530,8 +504,7 @@ impl Library {
     fn search(&mut self, page: u32, cx: &mut Context<Self>) {
         let query = self.query.read(cx).value().to_string();
         let source = self.source;
-        self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
+        let generation = self.state.begin_request();
         self.clear_results();
         self.busy = true;
         let task = self
@@ -543,7 +516,7 @@ impl Library {
                 .map_err(anyhow::Error::from)
                 .and_then(|result| result);
             let _ = this.update(cx, |this, cx| {
-                if this.generation != generation {
+                if !this.state.accepts(generation) {
                     return;
                 }
                 this.busy = false;
@@ -584,8 +557,7 @@ impl Library {
         let entry = entry.clone();
         self.catalog_message = None;
         self.clear_preview();
-        self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
+        let generation = self.state.begin_request();
         self.busy = true;
         let task = self
             .runtime
@@ -596,12 +568,20 @@ impl Library {
                 .map_err(anyhow::Error::from)
                 .and_then(|result| result);
             let _ = this.update(cx, |this, cx| {
-                if this.generation != generation {
+                if !this.state.accepts(generation) {
                     return;
                 }
                 this.busy = false;
                 match result {
-                    Ok(profile) => return this.show_preview(profile, Some(index), cx),
+                    Ok(profile) => {
+                        return this.show_preview(
+                            Preview {
+                                result: Some(index),
+                                ..Preview::new(profile)
+                            },
+                            cx,
+                        );
+                    }
                     Err(e) => {
                         this.catalog_message = Some(Message::Detail(
                             "Preview failed",
@@ -632,45 +612,37 @@ impl Library {
             multiple: false,
             prompt: None,
         });
-        self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
+        let generation = self.state.begin_request();
         self.busy = false;
-        self.confirm = false;
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let result = receiver.await;
             let _ = this.update(cx, |this, cx| {
-                if this.generation != generation {
+                if !this.state.accepts(generation) {
                     return;
                 }
-                match result {
+                let imported = match result {
                     Ok(Ok(Some(paths))) => {
-                        if let Some(path) = paths.first() {
-                            match read_through_limit(path, MAX_FILE)
-                                .map_err(|_| Message::ImportFailed(
-                                    "Import failed. Check that the selected file is readable.",
-                                    "Import nie powiódł się. Sprawdź, czy można odczytać wybrany plik.",
-                                ))
-                                .and_then(|bytes| profiles::import(&bytes).map_err(Message::ImportFormat))
-                            {
-                                Ok(imported) => {
-                                    this.message = None;
-                                    this.show_preview(imported.profile, None, cx);
-                                    if let Some(preview) = &mut this.preview {
-                                        preview.file = path.file_name().map(|name| name.to_string_lossy().into_owned());
-                                        preview.control = imported.control.map(Arc::new);
-                                    }
-                                }
-                                Err(message) => this.message = Some(message),
-                            }
-                        }
+                        let Some(path) = paths.first() else { return };
+                        read_through_limit(path, MAX_FILE)
+                            .map_err(|_| Message::ImportFailed(
+                                "Import failed. Check that the selected file is readable.",
+                                "Import nie powiódł się. Sprawdź, czy można odczytać wybrany plik.",
+                            ))
+                            .and_then(|bytes| {
+                                let file = path.file_name().map(|name| name.to_string_lossy().into_owned());
+                                Preview::import(&bytes, file).map_err(Message::ImportFormat)
+                            })
                     }
-                    Ok(Ok(None)) => {}
-                    Ok(Err(_)) | Err(_) => {
-                        this.message = Some(Message::ImportFailed(
-                            "Import failed. Reopen the file picker and choose a profile.",
-                            "Import nie powiódł się. Otwórz ponownie okno wyboru pliku i wybierz profil.",
-                        ));
-                    }
+                    Ok(Ok(None)) => return,
+                    Ok(Err(_)) | Err(_) => Err(Message::ImportFailed(
+                        "Import failed. Reopen the file picker and choose a profile.",
+                        "Import nie powiódł się. Otwórz ponownie okno wyboru pliku i wybierz profil.",
+                    )),
+                };
+                this.message = this.state.finish_import(imported).err();
+                if this.message.is_none() {
+                    return this.preview_shown(cx);
                 }
                 cx.notify();
             });
@@ -814,11 +786,11 @@ impl Render for Library {
                 .child(Button::new("library-save").primary().label(l.tr("Save profile", "Zapisz profil"))
                     .disabled(!can_export || !self.library_ok)
                     .on_click(cx.listener(|this, _, _, cx| this.save(cx))))))
-            .child(status_text("library-save-source", if self.preview.is_some() {
+            .child(status_text("library-save-source", if self.state.preview().is_some() {
                 l.tr("Save and export source: preview. The editor draft is excluded.", "Źródło zapisu i eksportu: podgląd. Szkic edytora jest pomijany.")
-            } else if self.target.is_some() && self.hardware {
+            } else if self.state.target().applied.is_some() && self.state.target().hardware {
                 l.tr("Save and export source: confirmed settings, not the editor draft.", "Źródło zapisu i eksportu: potwierdzone ustawienia, nie szkic edytora.")
-            } else if self.target.is_some() {
+            } else if self.state.target().applied.is_some() {
                 l.tr("Save and export source: applied settings, not the editor draft.", "Źródło zapisu i eksportu: zastosowane ustawienia, nie szkic edytora.")
             } else {
                 l.tr("Save and export source: none. Import or preview a profile first.", "Źródło zapisu i eksportu: brak. Najpierw zaimportuj profil lub otwórz podgląd.")
@@ -858,7 +830,7 @@ impl Render for Library {
                 .text_color(muted),
             );
         }
-        let selected_local = self.preview.as_ref().and_then(|p| p.local);
+        let selected_local = self.state.preview().and_then(|p| p.local);
         for (index, item) in self.items.iter().enumerate() {
             let expanded = selected_local == Some(index);
             let action = if expanded {
@@ -873,11 +845,13 @@ impl Render for Library {
                 cx,
                 move |this, cx| {
                     if let Some(item) = this.items.get(index) {
-                        let profile = item.profile.clone();
-                        this.show_preview(profile, None, cx);
-                        if let Some(preview) = &mut this.preview {
-                            preview.local = Some(index);
-                        }
+                        this.show_preview(
+                            Preview {
+                                local: Some(index),
+                                ..Preview::new(item.profile.clone())
+                            },
+                            cx,
+                        );
                     }
                 },
             );
@@ -911,7 +885,7 @@ impl Render for Library {
                                         index,
                                         item: item.clone(),
                                     });
-                                    this.confirm = false;
+                                    this.state.transition(Event::Cancel);
                                     this.message = None;
                                     cx.notify();
                                 }
@@ -942,7 +916,7 @@ impl Render for Library {
                                 this.source = source;
                                 this.clear_results();
                                 this.page = 1;
-                                this.generation = this.generation.wrapping_add(1);
+                                this.state.begin_request();
                                 this.busy = false;
                                 cx.notify();
                             }
@@ -970,7 +944,7 @@ impl Render for Library {
                     }),
             );
         }
-        let selected = self.preview.as_ref().and_then(|p| p.result);
+        let selected = self.state.preview().and_then(|p| p.result);
         for (index, entry) in self.results.iter().enumerate() {
             let title = [
                 Some(entry.name.as_str()),
@@ -1027,12 +1001,10 @@ impl Render for Library {
                 view.child(row)
             };
         }
-        if selected.is_none() && selected_local.is_none() && self.preview.is_some() {
+        if selected.is_none() && selected_local.is_none() && self.state.preview().is_some() {
             view = view.child(self.preview_panel(None, cx));
         }
-        if let Some(preview) = &mut self.preview {
-            preview.reveal = false;
-        }
+        self.state.set_reveal(false);
         if std::mem::take(&mut self.reveal_name) {
             self.name.update(cx, |input, cx| input.focus(window, cx));
             view = view.on_children_prepainted(|children, window, _| {
@@ -1116,16 +1088,16 @@ impl Library {
 
     fn preview_panel(&self, result: Option<crate::FocusRow>, cx: &mut Context<Self>) -> Div {
         let l = self.language;
-        let can_replace = self.target.is_some() && self.writable;
+        let can_replace = self.state.can_replace();
         let mut view = v_flex().gap_3().min_w_0().children(result);
         if let Some(Preview {
             profile,
             reveal,
             file,
             ..
-        }) = &self.preview
+        }) = self.state.preview()
         {
-            if *reveal && self.confirm {
+            if *reveal && self.state.action().confirming {
                 // Keep the new warning and both choices visible at the bottom of a long preview.
                 view = view.on_children_prepainted(|children, window, _| {
                     if let Some(bounds) = children
@@ -1141,7 +1113,7 @@ impl Library {
                 // Keep the result, heading and first differences together when
                 // opening near the bottom or collapsing an earlier result.
                 let count = if file.is_some() {
-                    5 + usize::from(self.has_offline_draft)
+                    5 + usize::from(self.state.has_offline_draft())
                 } else {
                     4
                 };
@@ -1183,11 +1155,11 @@ impl Library {
                     ),
                 ));
             }
-            if let Some((_, current)) = &self.target {
+            if let Some((_, current)) = &self.state.target().applied {
                 view = view.child(
                     status_text(
                         "preview-basis",
-                        if self.hardware {
+                        if self.state.target().hardware {
                             l.tr(
                                 "Confirmed settings → preview",
                                 "Potwierdzone ustawienia → podgląd",
@@ -1201,7 +1173,7 @@ impl Library {
                     )
                     .text_color(cx.theme().muted_foreground),
                 );
-                if self.has_offline_draft {
+                if self.state.has_offline_draft() {
                     view = view.child(status_text("preview-draft", l.tr(
                         "The editor has unapplied changes. They are not included in this comparison.",
                         "W edytorze są niezastosowane zmiany. Porównanie ich nie obejmuje.",
@@ -1247,7 +1219,7 @@ impl Library {
                 if current == profile {
                     view = view.child(status_text(
                         "preview-equal",
-                        if self.hardware {
+                        if self.state.target().hardware {
                             l.tr(
                                 "Matches the confirmed settings.",
                                 "Podgląd jest zgodny z potwierdzonymi ustawieniami.",
@@ -1293,7 +1265,7 @@ impl Library {
                     )));
                 }
             }
-            if self.target.is_some() && !self.writable {
+            if self.state.target().applied.is_some() && !can_replace {
                 view = view.child(status_text(
                     "preview-read-only",
                     l.tr(
@@ -1302,9 +1274,10 @@ impl Library {
                     ),
                 ));
             }
-            let confirming = self.confirm;
+            let action = self.state.action();
+            let confirming = action.confirming;
             if confirming {
-                view = view.child(status_text("replace-warning", if self.hardware {
+                view = view.child(status_text("replace-warning", if self.state.target().hardware {
                     l.tr("Replacing can change the hardware preset. Confirm only after reviewing the differences above.", "Zastąpienie może zmienić preset urządzenia. Potwierdź dopiero po sprawdzeniu powyższych różnic.")
                 } else {
                     l.tr(
@@ -1324,7 +1297,7 @@ impl Library {
                             Button::new("library-replace")
                                 .label(l.tr("Cancel", "Anuluj"))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirm = false;
+                                    this.state.transition(Event::Cancel);
                                     cx.notify();
                                 })),
                         )
@@ -1335,8 +1308,8 @@ impl Library {
                         } else {
                             "library-replace"
                         })
-                        .label(if self.hardware {
-                            if self.confirm {
+                        .label(if self.state.target().hardware {
+                            if confirming {
                                 l.tr(
                                     "Confirm Replace on hardware",
                                     "Potwierdź zastąpienie na urządzeniu",
@@ -1349,44 +1322,24 @@ impl Library {
                         } else {
                             l.tr("Load into editor", "Wczytaj do edytora")
                         })
-                        .when(confirming && !self.hardware, |button| {
+                        .when(confirming && !self.state.target().hardware, |button| {
                             button.ghost().text_color(cx.theme().danger)
                         })
                         .disabled(!can_replace)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.writable || this.confirm != confirming {
-                                return;
-                            }
-                            let (Some((stamp, current)), Some(preview)) =
-                                (&this.target, &mut this.preview)
-                            else {
-                                return;
+                            let saved = if this.library_ok {
+                                this.items.as_slice()
+                            } else {
+                                &[]
                             };
-                            if !confirming
-                                && (this.hardware
-                                    || needs_load_confirmation(
-                                        this.has_offline_draft,
-                                        current,
-                                        &preview.profile,
-                                        if this.library_ok { &this.items } else { &[] },
-                                    ))
-                            {
-                                this.pending_local = None;
-                                this.confirm = true;
-                                preview.reveal = true;
-                                cx.notify();
-                                return;
+                            match this.state.transition(Event::Load(action, saved)) {
+                                Effect::Ask => {
+                                    this.pending_local = None;
+                                    this.state.set_reveal(true);
+                                }
+                                Effect::Replace(event) => cx.emit(event),
+                                _ => return,
                             }
-                            cx.emit(Replace {
-                                stamp: *stamp,
-                                profile: preview.profile.clone(),
-                                control: if this.hardware {
-                                    None
-                                } else {
-                                    preview.control.clone()
-                                },
-                            });
-                            this.confirm = false;
                             cx.notify();
                         })),
                     ),
