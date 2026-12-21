@@ -33,6 +33,24 @@ For a draft, first complete the [release checklist](implementation-plan.md#relea
 
 Dependabot checks Cargo and GitHub Actions weekly. Review pinned actions first, then general dependencies, formats, transports and cryptography, and finally GPUI. Require all platform checks for each change. Exercise file round trips for format updates, protocol fixtures and authorized hardware checks for transport changes, and both languages and themes for GPUI. Review AES with ECB and RSA with its random number provider when their API versions change. Keep external actions pinned to full commit hashes with version comments.
 
+### Offline Rust checks on Ubuntu 24.04 amd64
+
+To run the checks without installing Rust or desktop development libraries, [prepare a bundle](../tools/prepare-offline.sh) on a connected machine. Use Ubuntu 24.04 amd64 on both ends with `build-essential`, Git, `pkg-config` and `zstd`. Preparation needs current APT indexes (including Universe) and access to Ubuntu packages, Rust and crates.io, but no administrator privileges.
+
+```sh
+tools/prepare-offline.sh ../pasmo-offline
+tar -C .. --zstd -cf ../pasmo-offline.tar.zst pasmo-offline
+```
+
+Transfer the archive privately to the offline machine. Put it next to the repository, with no existing `pasmo-offline` directory. From the workspace root, unpack it and prefix each [check](#checks) with the [launcher](../tools/run-offline.sh), for example:
+
+```sh
+tar -C .. --zstd -xf ../pasmo-offline.tar.zst
+../pasmo-offline/run cargo test --locked --workspace
+```
+
+The launcher sets Cargo's offline mode and points the command at the bundled toolchain, registry and native libraries. It does not sandbox build scripts or tests. To check without network access on a host that allows unprivileged user namespaces, prefix each invocation with `unshare -Urn`. Keep the unpacked directory writable: Cargo expands crates there. Prepare a new bundle when `rust-toolchain.toml` or `Cargo.lock` changes. This covers local checks, not packaging or hardware access.
+
 ### Offline draft regression check
 
 1. In a fresh offline session, save the flat curve in **Profiles**. In **Equalizer**, replace the gain in band 1 with `x` without applying it. Click band 2.
