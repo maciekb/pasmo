@@ -189,20 +189,85 @@ pub enum Error {
     Unavailable,
 }
 
+// Success leaves the link usable. The diagnostic alone cannot distinguish
+// a retired handle from a changed preset, or a reply from a worker timeout.
+type Exchange<T> = Result<T, Failure>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Disposition {
+    Keep,
+    Retire,
+    FirmwareDeadline(usb::FirmwareDeadline),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Failure {
+    error: Error,
+    link: Disposition,
+}
+
+impl Failure {
+    const STALE: Self = Self {
+        error: Error::Stale,
+        link: Disposition::Keep,
+    };
+
+    fn from_link(error: Error, unusable: bool) -> Self {
+        if unusable {
+            Self::retired(error)
+        } else {
+            error.into()
+        }
+    }
+
+    fn retired(error: Error) -> Self {
+        Self {
+            error,
+            link: Disposition::Retire,
+        }
+    }
+}
+
+// Session validation and transports without a more specific disposition.
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Timeout
+            | Error::EqUnavailable
+            | Error::InvalidReply
+            | Error::Disconnected
+            | Error::UnknownOutcome => Self::retired(error),
+            _ => Self {
+                error,
+                link: Disposition::Keep,
+            },
+        }
+    }
+}
+
+enum SaveFailure {
+    NotSent(Failure),
+    Unconfirmed,
+}
+
 /// One ordered conversation with a device. A successful send is not a readback.
 #[async_trait::async_trait]
 trait Link: Send {
-    async fn read(&mut self, field: Field) -> Result<Value, Error>;
+    async fn read_exchange(&mut self, field: Field) -> Exchange<Value>;
+    #[cfg(test)]
+    async fn read(&mut self, field: Field) -> Result<Value, Error> {
+        self.read_exchange(field)
+            .await
+            .map_err(|failure| failure.error)
+    }
     /// Adapters that address a slot or reread it internally must use the
     /// checked target, never a new slot discovered during the transaction.
-    async fn write(&mut self, field: Field, value: Value, preset: Option<i32>)
-    -> Result<(), Error>;
-    /// Preserve preparation errors. Once transmission is possible, a missing
-    /// confirmation must return UnknownOutcome, even if the worker exits.
-    async fn save(&mut self, _preset: i32) -> Result<(), Error> {
-        Err(Error::Unsupported)
+    async fn write(&mut self, field: Field, value: Value, preset: Option<i32>) -> Exchange<()>;
+    /// Once transmission is possible, losing the worker is an unconfirmed save.
+    async fn save(&mut self, _preset: i32) -> Result<k17::SaveAck, SaveFailure> {
+        Err(SaveFailure::NotSent(Error::Unsupported.into()))
     }
-    async fn retire_firmware_timeout(&mut self) -> bool {
+    async fn retire_firmware_timeout(&mut self, _: usb::FirmwareDeadline) -> bool {
         false
     }
     async fn close(&mut self) {}

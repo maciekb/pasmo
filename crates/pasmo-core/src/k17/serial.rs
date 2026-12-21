@@ -1,5 +1,5 @@
 use super::tables::{FREQUENCIES, Q_VALUES};
-use crate::{Band, Endpoint, Error, Field, Link, Model, Route, Shape, Value};
+use crate::{Band, Endpoint, Error, Field, Link, Model, Route, SaveFailure, Shape, Value};
 use std::{
     io::{Read, Write},
     sync::mpsc,
@@ -8,11 +8,22 @@ use std::{
 use tokio::sync::oneshot;
 
 const HEARTBEAT: Duration = Duration::from_secs(3);
+#[derive(Debug)]
+pub(crate) struct SaveAck(());
+
+#[cfg(test)]
+impl SaveAck {
+    pub(crate) fn fixture() -> Self {
+        Self(())
+    }
+}
+
+type SaveResult = Result<SaveAck, SaveFailure>;
 type Reply = oneshot::Sender<Result<Value, Error>>;
 enum Command {
     Read(Field, Reply),
     Write(Field, Value, Option<i32>, Reply),
-    Save(i32, Reply),
+    Save(i32, oneshot::Sender<SaveResult>),
     Close(Option<oneshot::Sender<()>>),
 }
 struct Serial {
@@ -79,19 +90,19 @@ pub(super) async fn open(endpoint: &Endpoint) -> Result<Box<dyn Link>, Error> {
 }
 #[async_trait::async_trait]
 impl Link for Serial {
-    async fn read(&mut self, field: Field) -> Result<Value, Error> {
+    async fn read_exchange(&mut self, field: Field) -> crate::Exchange<Value> {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(Command::Read(field, tx))
             .map_err(|_| Error::Disconnected)?;
-        rx.await.map_err(|_| Error::Disconnected)?
+        Ok(rx.await.map_err(|_| Error::Disconnected)??)
     }
     async fn write(
         &mut self,
         field: Field,
         value: Value,
         preset: Option<i32>,
-    ) -> Result<(), Error> {
+    ) -> crate::Exchange<()> {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(Command::Write(field, value, preset, tx))
@@ -99,14 +110,13 @@ impl Link for Serial {
         rx.await.map_err(|_| Error::Disconnected)??;
         Ok(())
     }
-    async fn save(&mut self, preset: i32) -> Result<(), Error> {
+    async fn save(&mut self, preset: i32) -> SaveResult {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(Command::Save(preset, tx))
-            .map_err(|_| Error::Disconnected)?;
+            .map_err(|_| SaveFailure::NotSent(crate::Failure::retired(Error::Disconnected)))?;
         // Once queued, losing the worker cannot rule out transmission.
-        rx.await.map_err(|_| Error::UnknownOutcome)??;
-        Ok(())
+        rx.await.unwrap_or(Err(SaveFailure::Unconfirmed))
     }
     async fn close(&mut self) {
         let (tx, rx) = oneshot::channel();
@@ -232,8 +242,7 @@ impl<P: Port> Worker<P> {
                     let _ = reply.send(self.write(f, v, preset).map(|_| v));
                 }
                 Ok(Command::Save(preset, reply)) => {
-                    let result = self.save(preset);
-                    let _ = reply.send(result.map(|()| Value::Number(preset)));
+                    let _ = reply.send(self.save(preset));
                 }
                 Ok(Command::Close(done)) => {
                     let _ = self.disconnect();
@@ -413,11 +422,11 @@ impl<P: Port> Worker<P> {
             _ => Err(Error::Unsupported),
         }
     }
-    fn save(&mut self, preset: i32) -> Result<(), Error> {
+    fn prepare_save(&mut self, preset: i32) -> crate::Exchange<Vec<u8>> {
         let packet = save_packet(preset)?;
         let live = i32::from(self.preset()?);
         if live != preset {
-            return Err(Error::Stale);
+            return Err(Error::Stale.into());
         }
         // BB has no request ID. Discard both sources of already received
         // bytes, without disturbing output or claiming to catch bytes in flight.
@@ -428,7 +437,12 @@ impl<P: Port> Worker<P> {
                 self.failed = true;
                 Error::Disconnected
             })?;
-        self.ack(&packet).map_err(|_| Error::UnknownOutcome)
+        Ok(packet)
+    }
+    fn save(&mut self, preset: i32) -> SaveResult {
+        let packet = self.prepare_save(preset).map_err(SaveFailure::NotSent)?;
+        self.ack(&packet).map_err(|_| SaveFailure::Unconfirmed)?;
+        Ok(SaveAck(()))
     }
     fn disconnect(&mut self) -> Result<(), Error> {
         if self.failed {

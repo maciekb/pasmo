@@ -15,18 +15,20 @@ struct Device {
     change_preset_on: Option<Field>,
     preset_during_curve: std::collections::VecDeque<i32>,
     read_error: Option<(Field, Error)>,
+    write_error: Option<Error>,
+    failed: bool,
     curve_ready: Option<tokio::time::Instant>,
     ignore: bool,
 }
 
 #[async_trait::async_trait]
 impl Link for Unit {
-    async fn read(&mut self, field: Field) -> Result<Value, Error> {
+    async fn read_exchange(&mut self, field: Field) -> crate::Exchange<Value> {
         let mut unit = self.0.lock().unwrap();
         if let Some((target, error)) = unit.read_error
             && target == field
         {
-            return Err(error);
+            return Err(Failure::from_link(error, unit.failed));
         }
         if unit
             .curve_ready
@@ -44,31 +46,40 @@ impl Link for Unit {
         if unit.change_preset_on == Some(field) {
             unit.values.insert(Field::Preset, Value::Number(161));
         }
-        unit.values.get(&field).copied().ok_or(Error::Unsupported)
+        unit.values
+            .get(&field)
+            .copied()
+            .ok_or_else(|| Error::Unsupported.into())
     }
 
-    async fn write(&mut self, field: Field, value: Value, _: Option<i32>) -> Result<(), Error> {
+    async fn write(&mut self, field: Field, value: Value, _: Option<i32>) -> Exchange<()> {
         let mut unit = self.0.lock().unwrap();
+        if let Some(error) = unit.write_error {
+            return Err(Failure::from_link(error, unit.failed));
+        }
         unit.writes.push((field, value));
         if unit.reject_on == Some(field) {
-            return Err(Error::Rejected);
+            return Err(Error::Rejected.into());
         }
         if !unit.ignore {
             unit.values.insert(field, value);
         }
         if unit.lose_on == Some(field) {
-            return Err(Error::Disconnected);
+            return Err(Error::Disconnected.into());
         }
         Ok(())
     }
 
-    async fn save(&mut self, preset: i32) -> Result<(), Error> {
+    async fn save(&mut self, preset: i32) -> Result<crate::k17::SaveAck, crate::SaveFailure> {
         let mut unit = self.0.lock().unwrap();
         if let Some(error) = unit.save_error {
-            return Err(error);
+            return Err(match error {
+                Error::UnknownOutcome => crate::SaveFailure::Unconfirmed,
+                _ => crate::SaveFailure::NotSent(error.into()),
+            });
         }
         unit.saves.push(preset);
-        Ok(())
+        Ok(crate::k17::SaveAck::fixture())
     }
 }
 
@@ -321,6 +332,74 @@ async fn interrupted_reads_require_a_fresh_fallback_snapshot_before_editing() {
         assert_eq!(state.active.unwrap().number(Field::Preamp), Some(-60));
         assert!(active.0.lock().unwrap().writes.is_empty());
         assert!(peer.0.lock().unwrap().writes.is_empty());
+    }
+}
+
+// A local refusal does not invalidate a link, but the same diagnostic
+// after transport loss must leave the fallback locked until refresh.
+#[tokio::test]
+async fn refused_edit_uses_link_disposition() {
+    for error in [Error::Denied, Error::Unsupported] {
+        for write in [false, true] {
+            for failed in [false, true] {
+                let (mut session, ble) = setup(Route::Ble, 160).await;
+                let (fallback, usb) = setup(Route::Usb, 160).await;
+                session.paired = fallback.active;
+                {
+                    let mut device = ble.0.lock().unwrap();
+                    device.failed = failed;
+                    if write {
+                        device.write_error = Some(error);
+                    } else {
+                        device.read_error = Some((Field::Preamp, error));
+                    }
+                }
+                assert_eq!(session.execute(edit(&session)).await, Err(error));
+                let state = session.state();
+                assert_eq!(state.blocked, failed);
+                assert_eq!(state.paired.is_none(), failed);
+                let route = state.active.unwrap().endpoint.route;
+                assert_eq!(route, if failed { Route::Usb } else { Route::Ble });
+                assert!(session.verified().is_empty());
+                if failed {
+                    assert_eq!(session.execute(edit(&session)).await, Err(Error::Conflict));
+                    session.execute(Command::Refresh).await.unwrap();
+                    assert!(!session.state().blocked);
+                }
+                assert!(ble.0.lock().unwrap().writes.is_empty());
+                assert!(usb.0.lock().unwrap().writes.is_empty());
+                eprintln!(
+                    "{error:?} write={write} failed={failed}: active={route:?}, blocked={}, no replay",
+                    state.blocked
+                );
+            }
+        }
+    }
+}
+
+// A lost BLE peer must not take a second refresh or a replay of a verified USB edit.
+#[tokio::test]
+async fn usb_edit_drops_retired_ble_peer() {
+    for (field, verified) in [
+        (Field::Preset, &[][..]),
+        (Field::Firmware, &[Field::Preamp][..]),
+    ] {
+        let (mut session, usb) = setup(Route::Usb, 160).await;
+        let (paired, ble) = setup(Route::Ble, 160).await;
+        session.paired = paired.active;
+        ble.0.lock().unwrap().read_error = Some((field, Error::Disconnected));
+        assert_eq!(session.execute(edit(&session)).await, Err(Error::Conflict));
+        let state = session.state();
+        assert!(state.blocked);
+        assert!(state.paired.is_none());
+        assert_eq!(state.active.unwrap().endpoint.route, Route::Usb);
+        assert_eq!(session.verified(), verified);
+        assert_eq!(session.execute(edit(&session)).await, Err(Error::Conflict));
+        session.execute(Command::Refresh).await.unwrap();
+        assert!(!session.state().blocked);
+        assert_eq!(usb.0.lock().unwrap().writes.len(), verified.len());
+        assert!(ble.0.lock().unwrap().writes.is_empty());
+        eprintln!("lost BLE on {field:?}: verified={verified:?}, one USB refresh unlocked editing");
     }
 }
 

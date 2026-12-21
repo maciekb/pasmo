@@ -220,7 +220,7 @@ impl Reports for Port {
     }
 }
 
-fn endpoint(model: Model) -> Endpoint {
+pub(super) fn endpoint(model: Model) -> Endpoint {
     Endpoint {
         id: "01".into(),
         name: format!("{model:?}"),
@@ -502,22 +502,31 @@ async fn linked_loss_locks_ble() {
     }
 }
 
+// Only a missing firmware reply qualifies for the initial USB recovery.
 #[test]
 fn terminal_reply_errors_fence_every_follow_up() {
     for fault in [Fault::Silent, Fault::Malformed] {
         let bus = Bus::default();
         let mut device = bus.open(&endpoint(Model::Btr17)).unwrap();
         bus.fault(11, fault);
-        assert!(matches!(
-            device.transact(Field::Firmware, None),
-            Err(Error::Timeout | Error::InvalidReply)
-        ));
+        let failure = device.transact(Field::Firmware, None).unwrap_err();
+        match fault {
+            Fault::Silent => {
+                assert_eq!(failure.error, Error::Timeout);
+                assert!(matches!(failure.link, Disposition::FirmwareDeadline(_)));
+            }
+            Fault::Malformed => assert_eq!(failure, Failure::retired(Error::InvalidReply)),
+            _ => unreachable!(),
+        }
         for (field, value) in [
             (Field::Firmware, None),
             (Field::Preset, None),
             (Field::Preamp, Some(Value::Number(-1))),
         ] {
-            assert_eq!(device.transact(field, value), Err(Error::Stale));
+            assert_eq!(
+                device.transact(field, value),
+                Err(Failure::retired(Error::Stale))
+            );
         }
         assert_eq!(bus.trace.lock().unwrap().commands, [vec![11]]);
     }
@@ -647,6 +656,7 @@ async fn reopening_checks_the_selected_collection_before_any_command() {
 }
 
 // A saturated input queue is not evidence that the preset moved.
+// A full USB input queue fails before transmission, even on a write.
 #[tokio::test]
 async fn drain_limit_retires_reads_but_never_reports_an_unsent_write_as_unknown() {
     let bus = Bus {
@@ -668,12 +678,33 @@ async fn drain_limit_retires_reads_but_never_reports_an_unsent_write_as_unknown(
     })
     .await;
     let bus = Bus::default();
-    let mut device = bus.open(&endpoint(Model::Btr17)).unwrap();
-    bus.trace.lock().unwrap().queued = Some((0, 65));
-    assert_eq!(
-        device.transact(Field::Preamp, Some(Value::Number(-1))),
-        Err(Error::Stale)
-    );
-    assert!(bus.trace.lock().unwrap().commands[0].is_empty());
+    BUS.scope(bus.clone(), async {
+        let (mut session, ble_writes) = ble_with_write_count(160).await;
+        session
+            .execute(Action::Pair(endpoint(Model::Btr17)))
+            .await
+            .unwrap();
+        session.execute(Action::Switch).await.unwrap();
+        let sent = bus.trace.lock().unwrap().commands[0].len();
+        let preflight = [0x16, 0x15, 0x16];
+        bus.trace.lock().unwrap().queued = Some((sent + preflight.len(), 65));
+        assert_eq!(session.execute(edit(&session, -1)).await, Err(Error::Stale));
+        let state = session.state();
+        assert!(state.blocked);
+        assert!(state.paired.is_none());
+        assert_eq!(state.active.unwrap().endpoint.route, Route::Ble);
+        assert!(session.verified().is_empty());
+        assert_eq!(
+            session.execute(edit(&session, -1)).await,
+            Err(Error::Conflict)
+        );
+        session.execute(Action::Refresh).await.unwrap();
+        assert!(!session.state().blocked);
+        let trace = bus.trace.lock().unwrap();
+        assert_eq!(&trace.commands[0][sent..], &preflight);
+        assert_eq!((trace.writes, ble_writes()), (0, 0));
+        eprintln!("USB preflight={preflight:02x?}: Stale, BLE locked, no writes");
+    })
+    .await;
     eprintln!("64 reports: probe sent; 65: no read or write sent, active USB removed");
 }

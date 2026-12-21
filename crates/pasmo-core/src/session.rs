@@ -4,7 +4,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::{Band, Endpoint, Error, Field, Link, Model, Profile, Route, Shape, Value};
+use crate::{
+    Band, Disposition, Endpoint, Error, Exchange, Failure, Field, Link, Model, Profile, Route,
+    Shape, Value,
+};
 
 static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 
@@ -157,10 +160,13 @@ impl Connection {
         };
         let mut result = connection.read_bank(None).await;
         let endpoint = &connection.data.endpoint;
-        if result == Err(Error::Timeout)
+        if let Err(Failure {
+            link: Disposition::FirmwareDeadline(deadline),
+            ..
+        }) = result
             && endpoint.route == Route::Usb
             && endpoint.model == Model::Btr17
-            && connection.link.retire_firmware_timeout().await
+            && connection.link.retire_firmware_timeout(deadline).await
         {
             // Keep only the slot for the DSP settling check across handles.
             let previous = connection.data.number(Field::Preset);
@@ -171,7 +177,7 @@ impl Connection {
         }
         if let Err(e) = result {
             connection.link.close().await;
-            return Err(e);
+            return Err(e.error);
         }
         connection.bump();
         Ok(connection)
@@ -184,31 +190,39 @@ impl Connection {
             && self.data.number(Field::Preset) == Some(0)
     }
 
-    async fn fetch(&mut self, field: Field) -> Result<(), Error> {
-        match self.link.read(field).await {
+    async fn fetch(&mut self, field: Field) -> Exchange<()> {
+        match self.link.read_exchange(field).await {
             Ok(value) => {
                 self.data.values.insert(field, value);
             }
-            Err(e @ (Error::Unsupported | Error::Rejected))
-                if self.data.legacy_curve_requires_custom() && matches!(field, Field::Band(_)) =>
-            {
+            Err(
+                e @ Failure {
+                    error: Error::Unsupported | Error::Rejected,
+                    ..
+                },
+            ) if self.data.legacy_curve_requires_custom() && matches!(field, Field::Band(_)) => {
                 return Err(e);
             }
-            Err(Error::Unsupported | Error::Rejected) => {
+            Err(Failure {
+                error: Error::Unsupported | Error::Rejected,
+                link: Disposition::Keep,
+            }) => {
                 self.data.values.remove(&field);
             }
-            Err(Error::Timeout)
-                if self.ambiguous_slot()
-                    && matches!(field, Field::Eq | Field::Preamp | Field::Band(_)) =>
+            Err(Failure {
+                error: Error::Timeout,
+                ..
+            }) if self.ambiguous_slot()
+                && matches!(field, Field::Eq | Field::Preamp | Field::Band(_)) =>
             {
-                return Err(Error::EqUnavailable);
+                return Err(Error::EqUnavailable.into());
             }
             Err(e) => return Err(e),
         }
         Ok(())
     }
 
-    async fn refresh(&mut self) -> Result<(), Error> {
+    async fn refresh(&mut self) -> Exchange<()> {
         let previous = self.data.number(Field::Preset);
         // A bank can change halfway through the read. Keep the last complete
         // snapshot (including its revision) until the new bank is verified.
@@ -221,16 +235,16 @@ impl Connection {
         Ok(())
     }
 
-    async fn read_bank(&mut self, previous: Option<i32>) -> Result<(), Error> {
+    async fn read_bank(&mut self, previous: Option<i32>) -> Exchange<()> {
         let model = self.data.endpoint.model;
         let route = self.data.endpoint.route;
         let mut curve = true;
         if model != Model::Eh11 {
-            let Value::Number(preset) = self.link.read(Field::Preset).await? else {
-                return Err(Error::InvalidReply);
+            let Value::Number(preset) = self.link.read_exchange(Field::Preset).await? else {
+                return Err(Error::InvalidReply.into());
             };
             if !self.data.presets().contains(&preset) {
-                return Err(Error::InvalidReply);
+                return Err(Error::InvalidReply.into());
             }
             // The BTR17 publishes the new slot ID before the DSP has loaded
             // its curve. Keep controls locked while the two banks switch.
@@ -290,19 +304,22 @@ impl Connection {
         self.data.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
     }
 
-    async fn check_preset(&mut self) -> Result<(), Error> {
+    async fn check_preset(&mut self) -> Exchange<()> {
         if let Some(expected) = self.data.value(Field::Preset)
-            && self.link.read(Field::Preset).await? != expected
+            && self.link.read_exchange(Field::Preset).await? != expected
         {
-            return Err(Error::Stale);
+            return Err(Failure::STALE);
         }
         if self.ambiguous_slot() {
             // Validate reachability without replacing the edit's baseline.
-            match self.link.read(Field::Eq).await {
+            match self.link.read_exchange(Field::Eq).await {
                 Ok(Value::Flag(_)) => (),
-                Ok(_) => return Err(Error::InvalidReply),
-                Err(Error::Timeout | Error::Rejected | Error::Unsupported) => {
-                    return Err(Error::EqUnavailable);
+                Ok(_) => return Err(Error::InvalidReply.into()),
+                Err(Failure {
+                    error: Error::Timeout | Error::Rejected | Error::Unsupported,
+                    ..
+                }) => {
+                    return Err(Error::EqUnavailable.into());
                 }
                 Err(e) => return Err(e),
             }
@@ -310,12 +327,12 @@ impl Connection {
         Ok(())
     }
 
-    async fn change(&mut self, field: Field, requested: Value) -> Result<(), Error> {
+    async fn change(&mut self, field: Field, requested: Value) -> Exchange<()> {
         let expected = self.data.normalize(field, requested)?;
         let previous = self.data.value(field).ok_or(Error::Unavailable)?;
         self.check_preset().await?;
-        if field != Field::Preset && self.link.read(field).await? != previous {
-            return Err(Error::Conflict);
+        if field != Field::Preset && self.link.read_exchange(field).await? != previous {
+            return Err(Error::Conflict.into());
         }
         if matches!(field, Field::Band(_) | Field::Preamp) && self.data.endpoint.model != Model::K17
         {
@@ -331,26 +348,30 @@ impl Connection {
         {
             Ok(()) => (),
             Err(
-                e @ (Error::Rejected
-                | Error::InvalidValue
-                | Error::Denied
-                | Error::Unsupported
-                | Error::Stale),
-            ) => return Err(e),
-            Err(_) => return Err(Error::UnknownOutcome),
+                failure @ Failure {
+                    error:
+                        Error::Rejected
+                        | Error::InvalidValue
+                        | Error::Denied
+                        | Error::Unsupported
+                        | Error::Stale,
+                    ..
+                },
+            ) => return Err(failure),
+            Err(_) => return Err(Error::UnknownOutcome.into()),
         }
         let actual = self
             .link
-            .read(field)
+            .read_exchange(field)
             .await
             .map_err(|_| Error::UnknownOutcome)?;
         if actual != expected {
-            return Err(Error::Conflict);
+            return Err(Error::Conflict.into());
         }
         if field == Field::Preset {
             self.refresh().await.map_err(|_| Error::UnknownOutcome)?;
             if self.data.value(field) != Some(expected) {
-                return Err(Error::Conflict);
+                return Err(Error::Conflict.into());
             }
         } else {
             self.check_preset()
@@ -401,17 +422,6 @@ pub struct Session {
     blocked: bool,
     settling: bool,
     verified: Vec<Field>,
-}
-
-fn loses_route(error: Error) -> bool {
-    matches!(
-        error,
-        Error::Timeout
-            | Error::EqUnavailable
-            | Error::InvalidReply
-            | Error::Disconnected
-            | Error::UnknownOutcome
-    )
 }
 
 impl Session {
@@ -518,7 +528,7 @@ impl Session {
             Command::Probe | Command::Refresh => {
                 let probe = matches!(command, Command::Probe) && !self.settling;
                 let mut result = self.read_routes(probe).await;
-                if result == Err(Error::Stale)
+                if result == Err(Failure::STALE)
                     && self
                         .active
                         .as_ref()
@@ -528,9 +538,9 @@ impl Session {
                     // interval, then defer further motion to the next idle probe.
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     result = self.read_routes(false).await;
-                    if result == Err(Error::Stale) && !self.blocked {
+                    if result == Err(Failure::STALE) && !self.blocked {
                         self.settling = true;
-                        return result;
+                        return result.map_err(|failure| failure.error);
                     }
                 }
                 self.settling = false;
@@ -538,13 +548,14 @@ impl Session {
             }
             _ => self.run(command).await,
         };
-        if let Err(error) = result {
-            if loses_route(error) {
+        if let Err(Failure { error, link }) = result {
+            if link != Disposition::Keep {
                 if let Some(mut active) = self.active.take() {
                     active.link.close().await;
                 }
                 // A linked fallback can be read, but never receives a replay.
                 self.active = self.paired.take();
+                self.blocked = true;
             }
             if !self.verified.is_empty()
                 || !writing
@@ -556,10 +567,10 @@ impl Session {
                 self.blocked = true;
             }
         }
-        result
+        result.map_err(|failure| failure.error)
     }
 
-    async fn read_routes(&mut self, probe: bool) -> Result<(), Error> {
+    async fn read_routes(&mut self, probe: bool) -> Exchange<()> {
         let active = self.active.as_mut().ok_or(Error::Disconnected)?;
         if probe {
             if active.data.endpoint.model == Model::Eh11 {
@@ -567,7 +578,7 @@ impl Session {
             }
             let changed = match active.check_preset().await {
                 Ok(()) => false,
-                Err(Error::Stale) => true,
+                Err(Failure::STALE) => true,
                 Err(error) => return Err(error),
             };
             if !changed {
@@ -576,10 +587,10 @@ impl Session {
                 };
                 match peer.check_preset().await {
                     Ok(()) => return Ok(()),
-                    Err(Error::Stale) => (),
+                    Err(Failure::STALE) => (),
                     Err(_) => {
                         self.unlink().await;
-                        return Err(Error::Conflict);
+                        return Err(Error::Conflict.into());
                     }
                 }
             }
@@ -589,56 +600,56 @@ impl Session {
         if let Some(peer) = &mut self.paired {
             match peer.refresh().await {
                 Ok(()) => (),
-                Err(Error::Stale) => return Err(Error::Stale),
+                Err(Failure::STALE) => return Err(Failure::STALE),
                 Err(_) => {
                     self.unlink().await;
-                    return Err(Error::Conflict);
+                    return Err(Error::Conflict.into());
                 }
             }
             // The first bank may have changed while reading the second.
             active.check_preset().await?;
             if self.mismatch() {
-                return Err(Error::Conflict);
+                return Err(Error::Conflict.into());
             }
         }
         self.blocked = false;
         Ok(())
     }
 
-    async fn peer_conflict(&mut self, error: Error) -> Error {
-        // A changed preset is recoverable on the same link, a fenced USB handle is not.
-        if loses_route(error)
-            && self
-                .paired
-                .as_ref()
-                .is_some_and(|p| p.data.endpoint.route == Route::Usb)
-        {
+    async fn peer_conflict(&mut self, failure: Failure) -> Failure {
+        if failure.link != Disposition::Keep {
             self.unlink().await;
         }
-        Error::Conflict
+        Error::Conflict.into()
     }
 
-    async fn run(&mut self, command: Command) -> Result<(), Error> {
+    async fn run(&mut self, command: Command) -> Exchange<()> {
         let active = self.active.as_mut().ok_or(Error::Disconnected)?;
         let (revision, changes) = match command {
             Command::Save { revision } => {
                 if revision != active.data.revision {
-                    return Err(Error::Stale);
+                    return Err(Failure::STALE);
                 }
                 if active.data.endpoint.model != Model::K17
                     || active.data.endpoint.route != Route::Serial
                 {
-                    return Err(Error::Unsupported);
+                    return Err(Error::Unsupported.into());
                 }
                 let Some(Value::Number(preset)) = active.data.value(Field::Preset) else {
-                    return Err(Error::Unavailable);
+                    return Err(Error::Unavailable.into());
                 };
                 if !(7..=0x10).contains(&preset) || !active.data.editable() {
-                    return Err(Error::Denied);
+                    return Err(Error::Denied.into());
                 }
                 active.check_preset().await?;
                 // Only the transport knows whether a save byte could have been sent.
-                return active.link.save(preset).await;
+                return match active.link.save(preset).await {
+                    Ok(_ack) => Ok(()),
+                    Err(crate::SaveFailure::NotSent(failure)) => Err(failure),
+                    Err(crate::SaveFailure::Unconfirmed) => {
+                        Err(Failure::retired(Error::UnknownOutcome))
+                    }
+                };
             }
             Command::Set {
                 revision,
@@ -647,7 +658,7 @@ impl Session {
             } => (revision, vec![(field, value)]),
             Command::Replace { revision, profile } => {
                 if active.data.endpoint.model != Model::Btr17 || profile.bands.len() != 10 {
-                    return Err(Error::InvalidValue);
+                    return Err(Error::InvalidValue.into());
                 }
                 let changes =
                     std::iter::once((Field::Preamp, Value::Number(profile.preamp.into())))
@@ -664,7 +675,7 @@ impl Session {
             _ => unreachable!("connection commands are handled before I/O"),
         };
         if revision != active.data.revision {
-            return Err(Error::Stale);
+            return Err(Failure::STALE);
         }
         // Validate the entire profile before the first irreversible change.
         for &(field, value) in &changes {
@@ -684,7 +695,7 @@ impl Session {
                 return Err(self.peer_conflict(error).await);
             }
             if peer.data.value(Field::Preset) != active.data.value(Field::Preset) {
-                return Err(Error::Conflict);
+                return Err(Error::Conflict.into());
             }
         }
         Ok(())

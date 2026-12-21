@@ -2,6 +2,8 @@ mod lan;
 mod serial;
 mod tables;
 
+pub(crate) use serial::SaveAck;
+
 use crate::{Endpoint, Error, Link, Model, Route};
 
 pub(super) fn normalize(route: Route, band: crate::Band) -> Result<crate::Band, Error> {

@@ -11,7 +11,9 @@ use std::{
 use hidapi::{BusType, HidApi, HidDevice, MAX_REPORT_DESCRIPTOR_SIZE};
 use tokio::sync::oneshot;
 
-use crate::{Band, Endpoint, Error, Field, Link, Model, Route, Shape, Value};
+use crate::{
+    Band, Disposition, Endpoint, Error, Exchange, Failure, Field, Link, Model, Route, Shape, Value,
+};
 
 const REPORT_ID: u8 = 7;
 const MAX_REPORT: usize = 4096;
@@ -510,31 +512,32 @@ fn reply(field: Field, model: Model, report: &[u8]) -> Result<Option<Value>, Err
     Ok(Some(value))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FirmwareDeadline(());
+
+struct CheckedReply(Value);
+
 impl<H: Reports> Device<H> {
-    fn transact(&mut self, field: Field, value: Option<Value>) -> Result<Option<Value>, Error> {
+    fn transact(&mut self, field: Field, value: Option<Value>) -> Exchange<Option<Value>> {
         if self.fenced {
-            return Err(Error::Stale);
+            return Err(Failure::retired(Error::Stale));
         }
         let result = self.transact_inner(field, value);
-        if matches!(
-            result,
-            Err(Error::Disconnected | Error::Timeout | Error::InvalidReply | Error::Stale)
-        ) {
-            self.fenced = true;
-        }
+        self.fenced = result.is_err_and(|failure| failure.link != Disposition::Keep);
         result
     }
 
-    fn transact_inner(
-        &mut self,
-        field: Field,
-        value: Option<Value>,
-    ) -> Result<Option<Value>, Error> {
+    fn transact_inner(&mut self, field: Field, value: Option<Value>) -> Exchange<Option<Value>> {
         let request = request(field, value, self.model, self.firmware)?;
         if field == Field::Firmware && matches!(self.source, VersionSource::Descriptor) {
-            return self.firmware.map(Some).ok_or(Error::Unsupported);
+            return self
+                .firmware
+                .map(Some)
+                .ok_or_else(|| Error::Unsupported.into());
         }
-        let result = self.exchange_request(field, value, request)?;
+        let result = self
+            .exchange_request(field, value, request)?
+            .map(|reply| reply.0);
         if field == Field::Firmware {
             self.firmware = result;
         }
@@ -546,7 +549,7 @@ impl<H: Reports> Device<H> {
         field: Field,
         value: Option<Value>,
         (command, payload): (u8, Vec<u8>),
-    ) -> Result<Option<Value>, Error> {
+    ) -> Exchange<Option<CheckedReply>> {
         // Clear queued unsolicited or old reports before issuing a new request.
         let mut input = vec![0; self.input_size + 1];
         for count in 0..=64 {
@@ -557,11 +560,11 @@ impl<H: Reports> Device<H> {
             if count == 64 {
                 // Stale on a read means preset motion. Only a write needs the
                 // distinction that nothing was sent before retiring this link.
-                return Err(if value.is_some() {
+                return Err(Failure::retired(if value.is_some() {
                     Error::Stale
                 } else {
                     Error::InvalidReply
-                });
+                }));
             }
         }
         let packet = frame(
@@ -571,15 +574,14 @@ impl<H: Reports> Device<H> {
             value.is_some(),
         );
         if packet.len() > self.output_size {
-            return Err(Error::Unsupported);
+            return Err(Error::Unsupported.into());
         }
         let mut output = vec![0; self.output_size + 1];
         output[0] = REPORT_ID;
         output[1..1 + packet.len()].copy_from_slice(&packet);
         let written = self.handle.send(&output)?;
         if written != output.len() {
-            self.fenced = true;
-            return Err(Error::Disconnected);
+            return Err(Failure::retired(Error::Disconnected));
         }
         if value.is_some() {
             return Ok(None);
@@ -589,12 +591,16 @@ impl<H: Reports> Device<H> {
         loop {
             let remaining = deadline.saturating_duration_since(self.handle.now());
             if remaining.is_zero() {
-                self.fenced = true;
-                return Err(if malformed {
-                    Error::InvalidReply
-                } else {
-                    Error::Timeout
-                });
+                if malformed {
+                    return Err(Failure::retired(Error::InvalidReply));
+                }
+                if self.model == Model::Btr17 && field == Field::Firmware {
+                    return Err(Failure {
+                        error: Error::Timeout,
+                        link: Disposition::FirmwareDeadline(FirmwareDeadline(())),
+                    });
+                }
+                return Err(Failure::retired(Error::Timeout));
             }
             let millis = remaining.as_millis().max(1).min(i32::MAX as u128) as i32;
             let size = self.handle.receive(&mut input, millis)?;
@@ -602,10 +608,10 @@ impl<H: Reports> Device<H> {
                 continue;
             }
             match reply(field, self.model, &input[..size]) {
-                Ok(Some(value)) => return Ok(Some(value)),
+                Ok(Some(value)) => return Ok(Some(CheckedReply(value))),
                 Ok(None) => {}
                 Err(Error::InvalidReply) => malformed = true,
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             }
         }
     }
@@ -621,12 +627,12 @@ enum Command {
     Transaction(
         Field,
         Option<Value>,
-        oneshot::Sender<Result<Option<Value>, Error>>,
+        oneshot::Sender<Exchange<Option<Value>>>,
     ),
 }
 
 struct UsbLink {
-    worker: Option<std::thread::JoinHandle<bool>>,
+    worker: Option<std::thread::JoinHandle<()>>,
     sender: Option<mpsc::Sender<Command>>,
     cancelled: Arc<AtomicBool>,
 }
@@ -641,13 +647,9 @@ impl Drop for CancelGuard {
 }
 
 impl UsbLink {
-    async fn transaction(
-        &mut self,
-        field: Field,
-        value: Option<Value>,
-    ) -> Result<Option<Value>, Error> {
+    async fn transaction(&mut self, field: Field, value: Option<Value>) -> Exchange<Option<Value>> {
         if self.cancelled.load(Ordering::Acquire) {
-            return Err(Error::Stale);
+            return Err(Failure::retired(Error::Stale));
         }
         let (tx, rx) = oneshot::channel();
         self.sender
@@ -661,22 +663,22 @@ impl UsbLink {
                 guard.1 = false;
                 result
             }
-            Err(_) => Err(Error::Disconnected),
+            Err(_) => Err(Failure::retired(Error::Disconnected)),
         }
     }
 }
 
 #[async_trait::async_trait]
 impl Link for UsbLink {
-    async fn read(&mut self, field: Field) -> Result<Value, Error> {
+    async fn read_exchange(&mut self, field: Field) -> Exchange<Value> {
         self.transaction(field, None)
             .await?
-            .ok_or(Error::InvalidReply)
+            .ok_or_else(|| Error::InvalidReply.into())
     }
-    async fn write(&mut self, field: Field, value: Value, _: Option<i32>) -> Result<(), Error> {
+    async fn write(&mut self, field: Field, value: Value, _: Option<i32>) -> Exchange<()> {
         self.transaction(field, Some(value)).await.map(|_| ())
     }
-    async fn retire_firmware_timeout(&mut self) -> bool {
+    async fn retire_firmware_timeout(&mut self, _: FirmwareDeadline) -> bool {
         // A cancelled operation or a worker timeout is not a HID reply timeout.
         if self.cancelled.load(Ordering::Acquire) {
             return false;
@@ -687,7 +689,7 @@ impl Link for UsbLink {
         };
         matches!(
             within_operation(tokio::task::spawn_blocking(move || worker.join())).await,
-            Ok(Ok(Ok(true)))
+            Ok(Ok(Ok(())))
         )
     }
     async fn close(&mut self) {
@@ -722,16 +724,13 @@ fn worker(mut device: Device<impl Reports>, source: VersionSource) -> Result<Box
                     break;
                 }
                 let result = device.transact(field, value);
-                let expired =
-                    field == Field::Firmware && value.is_none() && result == Err(Error::Timeout);
                 if response.send(result).is_err() {
                     break;
                 }
                 if device.fenced {
-                    return expired;
+                    break;
                 }
             }
-            false
         })
         .map_err(|_| Error::Unavailable)?;
     Ok(Box::new(UsbLink {
@@ -793,7 +792,7 @@ mod tests {
         assert_eq!(
             link.write(Field::Preamp, Value::Number(-10), Some(160))
                 .await,
-            Err(Error::Stale)
+            Err(Failure::retired(Error::Stale))
         );
         assert!(matches!(
             receiver.try_recv(),
@@ -801,12 +800,13 @@ mod tests {
         ));
     }
 
+    // The USB recovery contract excludes cancellation and the outer worker timeout.
     #[tokio::test(start_paused = true)]
     async fn worker_deadline_and_cancellation_never_allow_reopening() {
         for cancel in [false, true] {
             let (mut link, receiver) = test_link();
             let start = tokio::time::Instant::now();
-            let mut read = link.read(Field::Firmware);
+            let mut read = link.read_exchange(Field::Firmware);
             assert!(futures_util::poll!(&mut read).is_pending());
             let Command::Transaction(Field::Firmware, None, response) =
                 receiver.try_recv().unwrap()
@@ -816,15 +816,39 @@ mod tests {
             if cancel {
                 drop(read);
             } else {
-                assert_eq!(read.await, Err(Error::Timeout));
-                assert_eq!(start.elapsed(), Duration::from_secs(5));
+                assert_eq!(read.await, Err(Failure::retired(Error::Timeout)));
             }
-            assert!(response.send(Err(Error::Timeout)).is_err());
-            assert!(!link.retire_firmware_timeout().await);
-            assert_eq!(link.read(Field::Preset).await, Err(Error::Stale));
+            assert!(response.send(Err(Error::Timeout.into())).is_err());
+            assert!(!link.retire_firmware_timeout(FirmwareDeadline(())).await);
+            assert_eq!(
+                link.read_exchange(Field::Preset).await,
+                Err(Failure::retired(Error::Stale))
+            );
             assert!(matches!(
                 receiver.try_recv(),
                 Err(mpsc::TryRecvError::Empty)
+            ));
+            let mut session = crate::session::Session::with_test_link(
+                recovery::endpoint(Model::Btr17),
+                Box::new(link),
+            );
+            assert_eq!(
+                session.execute(crate::session::Command::Refresh).await,
+                Err(Error::Stale)
+            );
+            assert!(session.state().active.is_none());
+            assert!(session.state().blocked);
+            assert_eq!(
+                start.elapsed(),
+                if cancel {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(5)
+                }
+            );
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
             ));
             eprintln!(
                 "worker wait {:?}, cancelled={cancel}, no reopening or subsequent command",
@@ -838,15 +862,37 @@ mod tests {
     async fn ready_timeout_after_worker_deadline_cannot_reopen() {
         for millis in [4999, 5000, 5001] {
             let (mut link, receiver) = test_link();
-            link.worker = Some(std::thread::spawn(|| true));
-            let mut read = link.read(Field::Firmware);
+            let (exit, wait) = mpsc::channel();
+            link.worker = Some(std::thread::spawn(move || {
+                let _ = wait.recv();
+            }));
+            let mut read = link.read_exchange(Field::Firmware);
             assert!(futures_util::poll!(&mut read).is_pending());
             let Command::Transaction(_, _, response) = receiver.try_recv().unwrap();
-            response.send(Err(Error::Timeout)).unwrap();
+            response
+                .send(Err(Failure {
+                    error: Error::Timeout,
+                    link: Disposition::FirmwareDeadline(FirmwareDeadline(())),
+                }))
+                .unwrap();
             tokio::time::advance(Duration::from_millis(millis)).await;
-            assert_eq!(read.await, Err(Error::Timeout));
+            let failure = read.await.unwrap_err();
+            assert_eq!(failure.error, Error::Timeout);
             tokio::time::resume();
-            let reopen = link.retire_firmware_timeout().await;
+            let reopen = match failure.link {
+                Disposition::FirmwareDeadline(deadline) => {
+                    let mut joined = link.retire_firmware_timeout(deadline);
+                    assert!(futures_util::poll!(&mut joined).is_pending());
+                    exit.send(()).unwrap();
+                    joined.await
+                }
+                Disposition::Retire => {
+                    exit.send(()).unwrap();
+                    link.worker.take().unwrap().join().unwrap();
+                    false
+                }
+                Disposition::Keep => panic!("expired handle remained usable"),
+            };
             assert_eq!(reopen, millis < 5000);
             eprintln!("ready worker at {millis} ms: reopen={reopen}");
             tokio::time::pause();
